@@ -1,9 +1,11 @@
 import AppKit
+import Combine
 import SwiftUI
 
 @main
 @MainActor final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     let model = MonitorModel()
+    private var appearanceUpdates: AnyCancellable?
     var window: NSWindow!
     var symbol=""
     private var dismissingWindow=false
@@ -68,6 +70,19 @@ import SwiftUI
         w.center()
         w.setFrameAutosaveName("Rotor.Monitor")
         w.delegate=self
+        // A status-item popover can inherit the menu bar's appearance instead
+        // of the app's. Resolve the system choice for both surfaces together.
+        appearanceUpdates = model.$appearance.combineLatest(NSApp.publisher(for: \.effectiveAppearance))
+            .sink { [weak self] choice, system in
+                let appearance: NSAppearance?
+                switch choice {
+                case .system: appearance = system
+                case .light: appearance = NSAppearance(named: .aqua)
+                case .dark: appearance = NSAppearance(named: .darkAqua)
+                }
+                self?.window.appearance = appearance
+                self?.popover.appearance = appearance
+            }
         model.onRead = { [weak self] s in
             guard let button=self?.item.button else { return }
             let available=self?.model.metrics ?? s.available

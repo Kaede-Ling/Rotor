@@ -27,7 +27,8 @@ typedef struct { Packet request; } Sensor;
 typedef struct { Sensor mode, target; } FanKeys;
 struct Monitor {
     io_connect_t connection;
-    Sensor fan[4], power, temp[256];
+    Sensor fan[4], power, temp[256], diagnostic;
+    bool m4Pro, seenTemperature[256];
     double limit[4];
     int fanCount;
     FanKeys control[4];
@@ -40,10 +41,14 @@ struct Monitor {
     mach_port_t host;
 };
 
-static bool call(io_connect_t port, Packet *request, Packet *reply) {
+static bool exchangePacket(io_connect_t port, Packet *request, Packet *reply) {
     size_t s = sizeof(*reply);
     return IOConnectCallStructMethod(port, 2, request, sizeof(*request), reply, &s)
-        == KERN_SUCCESS && s == sizeof(*reply) && reply->result == 0;
+        == KERN_SUCCESS && s == sizeof(*reply);
+}
+
+static bool call(io_connect_t port, Packet *request, Packet *reply) {
+    return exchangePacket(port,request,reply) && reply->result==0;
 }
 
 static Sensor sensor(Monitor *m, const char *name) {
@@ -110,6 +115,7 @@ static void discoverTemperatures(Monitor *m) {
     char brand[80]={0}; size_t len=sizeof brand;
     sysctlbyname("machdep.cpu.brand_string",brand,&len,NULL,0);
     bool m3=strstr(brand,"Apple M3")!=NULL;
+    m->m4Pro=strcmp(brand,"Apple M4 Pro")==0;
     for (uint32_t i=0;i<length && m->n<256;i++) {
         Packet req={.command=8,.index=i},reply={0};
         if (!call(m->connection,&req,&reply)) continue;
@@ -150,11 +156,36 @@ static void discoverControl(Monitor *m, double count) {
     if (lo<hi) m->range=(FanReading){.count=m->fanCount,.minimum=lo,.maximum=hi};
 }
 
+int32_t rotorFanMode(Monitor *m,int index) {
+    if (!m || index<0 || index>=m->range.count) return -1;
+    double mode=value(m,&m->control[index].mode);
+    return isfinite(mode) ? (int32_t)mode : -1;
+}
+
+// Only Mac16,8 with two M4 Pro fans has evidence for this handoff.
+static void discoverHandoff(Monitor *m) {
+    if (!m->m4Pro || m->range.count!=2) return;
+    char model[64]={0};
+    size_t size=sizeof(model);
+    if (sysctlbyname("hw.model",model,&size,NULL,0)!=0 || strcmp(model,"Mac16,8")) return;
+    m->range.mac168=true;
+    Sensor flag=sensor(m,"Ftst");
+    if (flag.request.command==5 && flag.request.info.type=='ui8 ' &&
+        flag.request.info.size==1 && (flag.request.info.flags & 0x40))
+        m->diagnostic=flag;
+}
+
+int rotorDiagnostic(Monitor *m) {
+    if (!m || !m->range.mac168) return -1;
+    double valueNow=value(m,&m->diagnostic);
+    return isfinite(valueNow) ? (int)valueNow : -1;
+}
+
 static void readControl(Monitor *m, FanReading *out) {
     *out=m->range;
+    out->diagnostic=rotorDiagnostic(m);
     for (int i=0;i<out->count;i++) {
-        double mode=value(m,&m->control[i].mode);
-        out->mode[i]=isfinite(mode) ? (int32_t)mode : -1;
+        out->mode[i]=rotorFanMode(m,i);
         out->target[i]=value(m,&m->control[i].target);
     }
 }
@@ -199,6 +230,7 @@ Monitor *monitorOpen(void) {
     discoverControl(m,detected);
     m->power=sensor(m,"PSTR");
     discoverTemperatures(m);
+    discoverHandoff(m);
     return m;
 }
 
@@ -224,13 +256,9 @@ void monitorRead(Monitor *m, Reading *o) {
     }
     double watts=value(m,&m->power);
     if (watts > 0 && watts < 2000) o->watts = watts;
-    for (int i=0; i<m->n; i++) {
-        double t = value(m,m->temp+i);
-        o->keys[i] = m->temp[i].request.key;
-        o->temperatures[i] = t > 0 && t < 130 ? t : NAN;
-        o->hottest = fmax(o->hottest, o->temperatures[i]);
-        o->probes++;
-    }
+    o->m4Pro=m->m4Pro;
+    for (int i=0; i<m->n; i++)
+        rotorRecordTemperature(o,m->temp[i].request.key,value(m,m->temp+i),&m->seenTemperature[i]);
 #ifndef ROTOR_FAN_TOOL
     natural_t count;
     processor_info_array_t data;
@@ -277,27 +305,63 @@ void monitorClose(Monitor *m) {
 #ifdef ROTOR_FAN_TOOL
 // Only the short-lived helper contains a write command. The key addresses
 // and sizes come from discovery, never from the UI or the command channel.
-ModeResult rotorSetMode(Monitor *m,int index,bool manual) {
-    if (!m || index<0 || index>=m->range.count) return ModeNotSent;
-    if (value(m,&m->control[index].mode)!=(manual ? 0:1)) return ModeNotSent;
-    Packet p=m->control[index].mode.request,reply={0};
-    p.command=6;
-    p.bytes[0]=manual ? 1:0;
-    return call(m->connection,&p,&reply) ? ModeAccepted:ModeUncertain;
+static ModeResult writePacket(Monitor *m,Packet *p,bool releasing,uint64_t sent) {
+    Packet reply={0};
+    p->command=6;
+    // A sensor scan or a scheduler pause can outlast the app's request.
+    // Returning control must remain possible after the request expires.
+    if (!releasing && !rotorLeaseCurrent(sent,clock_gettime_nsec_np(CLOCK_MONOTONIC))) return ModeNotSent;
+    bool complete=exchangePacket(m->connection,p,&reply);
+    return rotorWriteReply(complete,reply.result);
 }
-bool rotorSetTarget(Monitor *m,int index,int32_t rpm) {
+
+ModeResult rotorSetDiagnostic(Monitor *m,bool enable,uint64_t sent) {
+    if (!m || !m->range.mac168 || m->diagnostic.request.command!=5) return ModeNotSent;
+    if (enable && (rotorFanMode(m,0)!=3 || rotorFanMode(m,1)!=3)) return ModeNotSent;
+    int flag=rotorDiagnostic(m);
+    if (flag<0) return ModeNotSent;
+    if (flag!=(enable ? 0:1)) return ModeHandoffLost;
+    Packet p=m->diagnostic.request;
+    p.bytes[0]=enable;
+    return writePacket(m,&p,!enable,sent);
+}
+
+ModeResult rotorSetMode(Monitor *m,int index,bool manual,bool handoff,uint64_t sent) {
+    if (!m || index<0 || index>=m->range.count) return ModeNotSent;
+    int32_t current=rotorFanMode(m,index);
+    if (rotorUnknownMode(current)) return ModeUnknown;
+    if (!manual && rotorSystemMode(current)) return ModeReleased;
+    if (manual ? current!=0 : current!=1) return ModeNotSent;
+    if (m->range.mac168) {
+        int flag=rotorDiagnostic(m);
+        if (flag<0) return ModeNotSent;
+        if (flag!=handoff) return ModeHandoffLost;
+    }
+    Packet p=m->control[index].mode.request;
+    p.bytes[0]=manual ? 1:0;
+    return writePacket(m,&p,!manual,sent);
+}
+ModeResult rotorSetTarget(Monitor *m,int index,int32_t rpm,bool handoff,uint64_t sent) {
     if (!m || index<0 || index>=m->range.count ||
-        rpm<m->range.minimum || rpm>m->range.maximum ||
-        value(m,&m->control[index].mode)!=1) return false;
-    Packet p=m->control[index].target.request,reply={0};
-    p.command=6;
+        rpm<m->range.minimum || rpm>m->range.maximum) return ModeNotSent;
+    int32_t current=rotorFanMode(m,index);
+    if (rotorUnknownMode(current)) return ModeUnknown;
+    if (rotorSystemMode(current)) return ModeReleased;
+    if (current!=1) return ModeNotSent;
+    if (m->range.mac168) {
+        int flag=rotorDiagnostic(m);
+        if (flag<0) return ModeNotSent;
+        if (flag!=handoff) return ModeHandoffLost;
+    }
+    Packet p=m->control[index].target.request;
     float target=rpm;
     memcpy(p.bytes,&target,sizeof target);
-    return call(m->connection,&p,&reply);
+    return writePacket(m,&p,false,sent);
 }
 #else
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 
@@ -327,8 +391,21 @@ int rotorAccept(int listener) {
     }
     return fd;
 }
-bool rotorCommand(int fd,int32_t rpm) {
-    FanCommand request={.sent=clock_gettime_nsec_np(CLOCK_MONOTONIC),.rpm=rpm};
-    return send(fd,&request,sizeof(request),0)==sizeof(request);
+bool rotorCommand(int fd,int32_t rpm,const uint32_t *keys,uint32_t count) {
+    if (count>256 || (rpm && !count) || (count && !keys)) return false;
+    FanCommand request={.sent=clock_gettime_nsec_np(CLOCK_MONOTONIC),.rpm=rpm,.probeCount=count};
+    if (count) memcpy(request.keys,keys,count*sizeof(*keys));
+    size_t sent=0;
+    while (sent<sizeof(request)) {
+        ssize_t n=send(fd,(const char *)&request+sent,sizeof(request)-sent,0);
+        if (n<0 && errno==EINTR) continue;
+        if (n<=0) {
+            // Never append a release command to an incomplete frame.
+            shutdown(fd,SHUT_WR);
+            return false;
+        }
+        sent+=(size_t)n;
+    }
+    return true;
 }
 #endif

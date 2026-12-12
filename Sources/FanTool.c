@@ -1,4 +1,4 @@
-#include "FanSession.h"
+#include "FanGuard.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/IOMessage.h>
@@ -45,17 +45,22 @@ static int channel(const char *path,pid_t parent) {
 
 static int run(int fd) {
     double last=clockSeconds();
+    FanCommand next;
+    size_t received=0;
     for (;;) {
         CFRunLoopRunInMode(kCFRunLoopDefaultMode,0.12,true);
         if (stopping) return FanOK;
         double now=clockSeconds();
         if (now-last>4) return FanDisconnected;
-        FanCommand latest={0}, next;
+        FanCommand latest={0};
         for (;;) {
-            ssize_t n=recv(fd,&next,sizeof(next),MSG_DONTWAIT);
+            ssize_t n=recv(fd,(char *)&next+received,sizeof(next)-received,MSG_DONTWAIT);
             if (n<0 && errno==EINTR) continue;
             if (n<0 && errno==EAGAIN) break;
-            if (n!=sizeof(next)) return FanDisconnected;
+            if (n<=0) return FanDisconnected;
+            received+=(size_t)n;
+            if (received<sizeof(next)) continue;
+            received=0;
             if (next.rpm==0) return FanOK;
             if (next.sent<=latest.sent) return FanDisconnected;
             latest=next;
@@ -64,13 +69,22 @@ static int run(int fd) {
         last=latest.sent/1e9;
         if (now-last>4 || last>clockSeconds()) return FanDisconnected;
         if (stopping) return FanOK;
-        int result=fanStep(&session,sensors,latest.rpm,now);
+        int result=fanStep(&session,sensors,&latest,now);
         if (result!=FanOK) return result;
     }
 }
 
 int main(int argc,char **argv) {
-    if (argc!=3 || geteuid()!=0) return 1;
+    if (geteuid()!=0) return 1;
+    if (argc==2 && strcmp(argv[1],"--restore-on-disconnect")==0) {
+        pid_t worker=guardWorker(STDIN_FILENO);
+        if (worker<=1) return 1;
+        Monitor *m=monitorOpen();
+        int result=guardRun(STDIN_FILENO,m,worker);
+        monitorClose(m);
+        return result;
+    }
+    if (argc!=3) return 1;
     int fd=channel(argv[1],(pid_t)strtol(argv[2],NULL,10));
     if (fd<0) return 1;
     signal(SIGHUP,stop); signal(SIGTERM,stop); signal(SIGINT,stop);
@@ -81,8 +95,10 @@ int main(int argc,char **argv) {
     int result=FanUnsupported;
     if (powerPort && notices && sensors) {
         CFRunLoopAddSource(CFRunLoopGetCurrent(),IONotificationPortGetRunLoopSource(notices),kCFRunLoopDefaultMode);
+        if (rotorDiagnostic(sensors)==0 && guardStart(argv[0])) session.watch=guardUpdate;
         result=run(fd);
         if (!fanRestore(&session,sensors)) result=FanRestoreFailed;
+        if (!guardFinish(!session.handoff) && result==FanOK) result=FanGuardFailed;
     }
     close(fd);
     monitorClose(sensors);

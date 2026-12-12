@@ -699,8 +699,10 @@ private struct FanPanel:View {
         if let blocked { return blocked }
         switch control.phase {
         case .automatic:
+            if sample.fanState?.diagnostic != nil { return "授权后，Rotor 会临时接管两枚风扇的散热控制" }
             let prefix=sample.fanCount>1 ? "\(sample.fanCount) 枚风扇同步调速":"系统自动"
             return prefix+" · 应用时需管理员授权"
+        case .adjusting where sample.fanState?.needsHandoff==true: return "正在等待系统交出风扇控制权"
         case .manual: return "手动 "+String(control.target ?? 0)+" RPM · 退出或休眠时恢复自动"
         default: return message
         }

@@ -188,7 +188,19 @@ struct ModelAngles:Equatable {
     }
 }
 
+enum RotorAppearance: String, CaseIterable {
+    case system, light, dark
+
+    static let defaultsKey = "RotorAppearance"
+    static var saved: Self {
+        UserDefaults.standard.string(forKey: defaultsKey).flatMap(Self.init(rawValue:)) ?? .system
+    }
+}
+
 @MainActor final class MonitorModel: ObservableObject {
+    @Published var appearance = RotorAppearance.saved {
+        didSet { UserDefaults.standard.set(appearance.rawValue, forKey: RotorAppearance.defaultsKey) }
+    }
     @Published private(set) var rotation=ModelRotation(.fan)
     var selected:Metric { rotation.metric }
     let fanControl=FanControl()

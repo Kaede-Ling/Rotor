@@ -6,12 +6,17 @@ struct FanState {
     let range:ClosedRange<Int>
     let modes:[Int32]
     let targets:[Double]
-    var automatic:Bool { modes.allSatisfy { $0==0 } }
+    let temperaturesReady:Bool
+    let diagnostic:Int32?
+    var systemManaged:Bool { (diagnostic ?? 0)==0 && modes.allSatisfy(rotorSystemMode) }
+    var needsHandoff:Bool { diagnostic != nil && modes.contains(3) }
     init?(_ reading:Reading) {
         let fan=reading.control
         guard (1...4).contains(fan.count),fan.count==reading.fanCount,
               fan.minimum>0,fan.minimum<fan.maximum,fan.maximum<20000 else { return nil }
         range=Int(fan.minimum)...Int(fan.maximum)
+        diagnostic=fan.mac168 ? fan.diagnostic:nil
+        temperaturesReady=withUnsafePointer(to:reading) { rotorFanTemperaturesReady($0) }
         modes=withUnsafeBytes(of:fan.mode) { Array($0.bindMemory(to:Int32.self).prefix(Int(fan.count))) }
         targets=withUnsafeBytes(of:fan.target) { Array($0.bindMemory(to:Double.self).prefix(Int(fan.count))) }
     }
@@ -22,6 +27,7 @@ struct FanState {
         return min(high,max(low,Int((raw/50).rounded())*50))
     }
     func matches(_ rpm:Int,measured:[Double?])->Bool {
+        (diagnostic ?? 0)>=0 && (diagnostic ?? 0)<=1 &&
         modes.allSatisfy { $0==1 } && targets.allSatisfy { abs($0-Double(rpm))<=1 }
         && measured.count==modes.count && measured.allSatisfy {
             guard let actual=$0 else { return false }
@@ -54,6 +60,10 @@ enum FanPhase:Equatable {
 
     func observe(_ sample:Sample) {
         last=sample
+        if running && phase != .restoring {
+            if (sample[.temperature] ?? 0)>=95 { restore(message:"芯片温度偏高"); return }
+            if sample.fanState?.temperaturesReady != true { restore(message:"温度读数异常"); return }
+        }
         guard phase == .manual || phase == .adjusting,let rpm=target else { return }
         let matches=sample.fanState?.matches(rpm,measured:sample.fans)==true
         let next:FanPhase=matches ? .manual:.adjusting
@@ -61,13 +71,21 @@ enum FanPhase:Equatable {
     }
     func unavailable(_ s:Sample)->String? {
         guard let status=s.fanState else { return "这台 Mac 未提供可用的调速接口" }
-        if s.probes.isEmpty || s.probes.contains(where:{ !$0.value.isFinite }) ||
-            status.modes.contains(-1) || !status.targets.allSatisfy(\.isFinite) ||
-            s.fans.contains(where:{$0==nil}) || s[.temperature]==nil { return "传感器读数不全，暂时无法调速" }
-        if !running && !status.automatic { return "风扇正由其他程序或系统接管" }
         if (s[.temperature] ?? 0)>=95 || ProcessInfo.processInfo.thermalState.rawValue>=2 {
             return "芯片温度偏高，请使用系统自动调速"
         }
+        if !status.temperaturesReady { return "芯片温度读数不全，暂时无法调速" }
+        if status.modes.contains(-1) || !status.targets.allSatisfy(\.isFinite) ||
+            s.fans.contains(where:{$0==nil}) { return "风扇读数不全，暂时无法调速" }
+        if status.diagnostic == -1 { return "无法确认散热控制状态，暂时无法调速" }
+        if !running && status.diagnostic == 1 { return "散热控制已被占用，暂时无法调速" }
+        if !running && status.diagnostic == nil && status.modes.contains(3) {
+            return "当前系统模式不支持手动调速"
+        }
+        if !running && status.needsHandoff && !status.modes.allSatisfy({ $0==3 }) {
+            return "两枚风扇的控制状态不一致，请稍后重试"
+        }
+        if !running && !status.systemManaged { return "风扇控制模式不支持切换" }
         return nil
     }
 
@@ -101,7 +119,11 @@ enum FanPhase:Equatable {
             guard lease.accept() else { return }
             phase = .adjusting
         }
-        if lease.send(target) { requested=true }
+        guard let last, last.fanState?.temperaturesReady == true else {
+            restore(message:"温度读数异常")
+            return
+        }
+        if lease.send(target,probes:last.probes) { requested=true }
         else { restore(message:"调速连接中断") }
     }
     func restore(message:String?=nil) {
@@ -120,12 +142,17 @@ enum FanPhase:Equatable {
             // fresh connection before allowing the application to terminate.
             phase = .restoring
             let count=last?.fanCount
+            let checkHandoff=last?.fanState?.diagnostic != nil
             Task {
                 let released=await Task.detached {
-                    try? await Task.sleep(nanoseconds:700_000_000)
-                    let reading=Sampler().next()
-                    guard let modes=reading.fanState?.modes,modes.count==count else { return false }
-                    return modes.allSatisfy { $0==0 || $0==3 }
+                    // The independent guard may still be waiting for a pending
+                    // write (1 s) or returning the global flag (another 1 s).
+                    for attempt in 0...6 {
+                        try? await Task.sleep(nanoseconds:attempt==0 ? 1_200_000_000:250_000_000)
+                        if let state=Sampler().next().fanState,state.modes.count==count,
+                           state.systemManaged && (!checkHandoff || state.diagnostic==0) { return true }
+                    }
+                    return false
                 }.value
                 complete(released ? 7:8)
             }
@@ -148,6 +175,8 @@ enum FanPhase:Equatable {
         case 7: phase = .notice("调速连接中断，已退出手动调速")
         case 8: phase = .notice("未能确认自动调速，请重启 Mac")
         case 9: phase = .notice("风扇控制权已变更，已停止调速")
+        case 10: phase = .notice("系统未允许切换到手动调速")
+        case 11: phase = .notice("调速保护程序不可用，已停止调速")
         default: phase = .notice("调速程序未正常完成，请核对风扇状态")
         }
         reason=nil
@@ -220,9 +249,12 @@ enum FanPhase:Equatable {
         closeListener()
         return true
     }
-    func send(_ rpm:Int)->Bool { channel>=0 && rotorCommand(channel,Int32(rpm)) }
+    func send(_ rpm:Int,probes:[Probe])->Bool {
+        let keys=probes.map(\.key)
+        return channel>=0 && rotorCommand(channel,Int32(rpm),keys,UInt32(keys.count))
+    }
     func release() {
-        if channel>=0 { _=send(0) }
+        if channel>=0 { _=rotorCommand(channel,0,nil,0) }
         else if process.isRunning { process.terminate() }
         closeChannel()
     }

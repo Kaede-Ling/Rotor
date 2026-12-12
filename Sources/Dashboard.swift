@@ -14,6 +14,52 @@ private extension View {
     }
 }
 
+private extension RotorAppearance {
+    var title: String {
+        switch self {
+        case .system: "跟随系统"
+        case .light: "浅色"
+        case .dark: "深色"
+        }
+    }
+    var icon: String {
+        switch self {
+        case .system: "circle.lefthalf.filled"
+        case .light: "sun.max"
+        case .dark: "moon"
+        }
+    }
+}
+
+struct AppearancePicker: View {
+    @Binding var selection: RotorAppearance
+    let compact: Bool
+
+    private var picker: some View {
+        Picker("外观", selection: $selection) {
+            ForEach(RotorAppearance.allCases, id: \.self) { choice in
+                Text(choice.title).tag(choice)
+            }
+        }
+    }
+
+    var body: some View {
+        if compact {
+            Menu {
+                picker.pickerStyle(.inline)
+            } label: {
+                Image(systemName: selection.icon).frame(width: 24, height: 24)
+            }
+            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
+            .accessibilityLabel("外观").accessibilityValue(selection.title)
+            .help("外观（\(selection.title)）")
+        } else {
+            picker.pickerStyle(.segmented).labelsHidden().fixedSize()
+                .help("外观")
+        }
+    }
+}
+
 struct Dashboard: View {
     @ObservedObject var model: MonitorModel
     let collapse:()->Void
@@ -56,12 +102,13 @@ struct Dashboard: View {
         .onExitCommand { if model.inspected != nil { model.live() } }
     }
     private var header: some View {
-        HStack(spacing: 12) {
+        HStack(spacing: model.inspected == nil ? 12 : 8) {
             Color.clear.frame(width:57,height:2)
             Text("Rotor").font(.system(size:19,weight:.bold,design:.rounded))
             Divider().frame(height:15)
             Text("\(Sample.chip)  ·  \(Int(Sample.capacity.rounded())) GiB")
                 .foregroundStyle(.secondary).font(.system(size:13,weight:.medium))
+                .lineLimit(1).minimumScaleFactor(0.8)
             Spacer()
             if let inspected=model.inspected {
                 Image(systemName:"clock.arrow.circlepath")
@@ -75,6 +122,7 @@ struct Dashboard: View {
                     Text(model.history.isEmpty ? "读取中" : "实时").foregroundStyle(.secondary)
                 }.font(.system(size:12,weight:.medium))
             }
+            AppearancePicker(selection: $model.appearance, compact: false)
             Button(action:collapse) {
                 Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:20,height:20)
             }.buttonStyle(.glass).buttonBorderShape(.circle)

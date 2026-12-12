@@ -19,6 +19,7 @@ struct Compact: View {
                     Text(Sample.chip).foregroundStyle(.secondary).font(.system(size:12,weight:.medium))
                 }
                 Spacer()
+                AppearancePicker(selection: $model.appearance, compact: true)
                 Button(action:expand) {
                     Image(systemName:"arrow.up.left.and.arrow.down.right").frame(width:24,height:24)
                 }.buttonStyle(.plain).help("打开完整窗口").accessibilityLabel("打开完整窗口")

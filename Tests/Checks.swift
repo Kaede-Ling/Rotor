@@ -118,6 +118,39 @@ import Foundation
         controllable.control.mode.1=1; controllable.control.target.1=1800
         expect(FanState(controllable)?.matches(1800,measured:[1800,nil])==false &&
                FanState(controllable)?.matches(1800,measured:[1800,1810])==true,"双扇均达到目标才显示手动")
+        var m4=controllable
+        m4.m4Pro=true
+        m4.fans=(0,0,0,0); m4.rpm=0
+        m4.control.mode=(3,3,0,0); m4.control.target=(0,0,0,0)
+        var seen=false
+        rotorRecordTemperature(&m4,0x54653035,58.4,&seen)
+        var unused=false
+        rotorRecordTemperature(&m4,0x54703044,-4,&unused)
+        rotorRecordTemperature(&m4,0x54703056,0,&unused)
+        let idle=fixture(m4)
+        expect(idle.fanState?.systemManaged==true && idle.fans==[0,0] && idle.probes.count==3 &&
+               idle.fanState?.temperaturesReady==true && idle.fanState?.matches(1800,measured:[0,0])==false,
+               "M4 Pro 模式 3 和停转风扇可以识别，忽略从未有效的占位温度")
+        expect(selection.unavailable(idle) != nil,"其他机型的模式 3 仅用于确认系统接管，不能直接申请手动")
+        m4.control.mac168=true
+        expect(FanState(m4)?.needsHandoff==true && FanState(m4)?.systemManaged==true,
+               "Mac16,8 模式 3 需要临时切换散热控制")
+        m4.control.diagnostic=1
+        expect(FanState(m4)?.systemManaged==false && selection.unavailable(fixture(m4)) != nil,
+               "Mac16,8 仍在诊断状态时不误报自动，不开启第二个会话")
+        m4.control.diagnostic = -1
+        expect(FanState(m4)?.systemManaged==false && selection.unavailable(fixture(m4)) != nil,
+               "读取不到诊断状态时既不申请控制也不确认恢复")
+        m4.control.diagnostic=0
+        m4.control.mac168=false
+        m4.control.mode.0=1
+        expect(FanState(m4)?.systemManaged==false,"另一程序控制任一风扇时不接管")
+        m4.control.mode.0=2
+        expect(FanState(m4)?.systemManaged==false,"未知模式不允许调速")
+        m4.control.mode.0=3
+        rotorRecordTemperature(&m4,0x54703044,0,&seen)
+        expect(FanState(m4)?.temperaturesReady==false && selection.unavailable(fixture(m4)) != nil,
+               "先前有效的温度探头失效时面板禁止调速")
         let face=ModelPose()
         let angled=face.dragged(dx:88,dy:31)
         let limit=ModelPose.maxTilt
