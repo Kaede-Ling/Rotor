@@ -245,6 +245,41 @@ struct Trace: View {
     }
 }
 
+struct ActivityMonitorLink: View {
+    let title: String
+    @State private var hovering = false
+    @FocusState private var focused: Bool
+    @State private var unavailable = false
+
+    var body: some View {
+        Button {
+            let workspace = NSWorkspace.shared
+            guard let url = workspace.urlForApplication(withBundleIdentifier: "com.apple.ActivityMonitor"),
+                  workspace.open(url) else {
+                unavailable = true
+                return
+            }
+        } label: {
+            HStack(spacing: 3) {
+                Text(title)
+                Image(systemName: "arrow.up.right").imageScale(.small)
+                    .opacity(hovering || focused ? 1 : 0)
+            }
+            .foregroundStyle(hovering || focused ? Color.accentColor : .primary)
+            .frame(minHeight: 20).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).fixedSize().focused($focused)
+        .pointerStyle(.link).onHover { hovering = $0 }
+        .accessibilityLabel("\(title)，打开活动监视器")
+        .help("打开活动监视器")
+        .alert("无法打开活动监视器", isPresented: $unavailable) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text("请在访达的“应用程序”中打开“实用工具”，再打开“活动监视器”。")
+        }
+    }
+}
+
 private struct Trend: View {
     @ObservedObject var model: MonitorModel
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -264,7 +299,7 @@ private struct Trend: View {
         let bounds=ChartScale(samples.filter { end.timeIntervalSince($0.date)<=span },key)
         VStack(spacing:8) {
             HStack(alignment:.center,spacing:13) {
-                Text(model.title(key)).font(.system(size:16,weight:.semibold))
+                ActivityMonitorLink(title: model.title(key)).font(.system(size:16,weight:.semibold))
                 if key != .power {
                     Text(detail).foregroundStyle(.secondary).font(.system(size:12)).monospacedDigit()
                         .lineLimit(1).minimumScaleFactor(0.8)

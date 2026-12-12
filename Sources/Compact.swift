@@ -41,7 +41,8 @@ struct Compact: View {
             }
             VStack(spacing:3) {
                 HStack(spacing:6) {
-                    Text(model.selected == .memory ? "内存占用率" : model.title(model.selected)).fontWeight(.semibold)
+                    ActivityMonitorLink(title: model.selected == .memory ? "内存占用率" : model.title(model.selected))
+                        .fontWeight(.semibold)
                     Spacer()
                     if model.selected == .memory, let s=model.current {
                         HStack(spacing:3) {
