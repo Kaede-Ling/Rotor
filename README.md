@@ -1,6 +1,19 @@
 # Rotor 1.7.2
 
-Rotor 是一款面向 Apple 芯片 Mac 的菜单栏性能监控工具。用可旋转的 3D 模型查看 CPU、GPU、内存、温度、功耗和风扇转速，拖动曲线可回看最近 5 分钟的读数。所有采样都在本机完成。
+在 Apple 芯片 Mac 的菜单栏查看 CPU、GPU、内存、温度、功耗和风扇转速。拖动曲线可回看最近 5 分钟的读数。所有数据都在本机采集。
+
+[观看 23.5 秒演示](#演示视频) · [从源码运行](#从源码运行) · [使用说明](#使用)
+
+<p align="center">
+  <img src=".github/images/fan-panel.webp" width="36%" alt="Rotor 菜单栏面板，显示风扇模型、实时转速和六项性能读数">
+  <img src=".github/images/cpu-window.webp" width="61%" alt="Rotor 完整窗口，显示 CPU 核心分组、各项性能曲线和最近一分钟的 CPU 占用">
+</p>
+
+## 演示视频
+
+拖动 3D 风扇调整视角，点开 CPU 查看各核心负载，再展开整机功耗明细。
+
+https://github.com/user-attachments/assets/94ea8ad7-44a8-46f3-87d7-f136b830f80a
 
 ## 从源码运行
 
