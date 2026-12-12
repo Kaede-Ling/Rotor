@@ -1,0 +1,21 @@
+name: Rotor checks
+
+on: pull_request
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check Swift and C
+        run: |
+          sdk="$(xcrun --sdk macosx26.5 --show-sdk-path)"
+          swiftc -swift-version 5 -sdk "$sdk" -target arm64-apple-macos26.0 -typecheck -import-objc-header Sources/Hardware.h Sources/*.swift
+          clang -Wall -Wextra -isysroot "$sdk" -target arm64-apple-macos26.0 -DROTOR_FAN_TOOL -fsyntax-only Sources/Hardware.c Sources/FanTool.c
+      - name: Run tests
+        run: bash Tests/run.sh Checks
