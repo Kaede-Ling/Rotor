@@ -33,30 +33,24 @@ private extension RotorAppearance {
 
 struct AppearancePicker: View {
     @Binding var selection: RotorAppearance
-    let compact: Bool
-
-    private var picker: some View {
-        Picker("外观", selection: $selection) {
-            ForEach(RotorAppearance.allCases, id: \.self) { choice in
-                Text(choice.title).tag(choice)
-            }
-        }
-    }
+    let size: CGFloat
 
     var body: some View {
-        if compact {
-            Menu {
-                picker.pickerStyle(.inline)
-            } label: {
-                Image(systemName: selection.icon).frame(width: 24, height: 24)
+        Menu {
+            Picker("外观", selection: $selection) {
+                ForEach(RotorAppearance.allCases, id: \.self) { choice in
+                    Text(choice.title).tag(choice)
+                }
             }
-            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            .accessibilityLabel("外观").accessibilityValue(selection.title)
-            .help("外观（\(selection.title)）")
-        } else {
-            picker.pickerStyle(.segmented).labelsHidden().fixedSize()
-                .help("外观")
+            .pickerStyle(.inline)
+        } label: {
+            Image(systemName: selection.icon)
         }
+        .menuStyle(.borderlessButton).menuIndicator(.hidden)
+        .frame(width: size, height: size)
+        .contentShape(.circle)
+        .accessibilityLabel("外观").accessibilityValue(selection.title)
+        .help("外观（\(selection.title)）")
     }
 }
 
@@ -122,7 +116,8 @@ struct Dashboard: View {
                     Text(model.history.isEmpty ? "读取中" : "实时").foregroundStyle(.secondary)
                 }.font(.system(size:12,weight:.medium))
             }
-            AppearancePicker(selection: $model.appearance, compact: false)
+            AppearancePicker(selection: $model.appearance, size: 28)
+                .glassEffect(.regular.interactive(), in: .circle)
             Button(action:collapse) {
                 Image(systemName:"arrow.down.right.and.arrow.up.left").frame(width:20,height:20)
             }.buttonStyle(.glass).buttonBorderShape(.circle)
