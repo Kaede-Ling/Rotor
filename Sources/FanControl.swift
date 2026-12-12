@@ -6,7 +6,8 @@ struct FanState {
     let range:ClosedRange<Int>
     let modes:[Int32]
     let targets:[Double]
-    let temperaturesReady:Bool
+    let temperatureStatus:Int
+    var temperaturesReady:Bool { temperatureStatus==RotorSensorsReady }
     let diagnostic:Int32?
     var systemManaged:Bool { (diagnostic ?? 0)==0 && modes.allSatisfy(rotorSystemMode) }
     var needsHandoff:Bool { diagnostic != nil && modes.contains(3) }
@@ -16,7 +17,7 @@ struct FanState {
               fan.minimum>0,fan.minimum<fan.maximum,fan.maximum<20000 else { return nil }
         range=Int(fan.minimum)...Int(fan.maximum)
         diagnostic=fan.mac168 ? fan.diagnostic:nil
-        temperaturesReady=withUnsafePointer(to:reading) { rotorFanTemperaturesReady($0) }
+        temperatureStatus=withUnsafePointer(to:reading) { Int(rotorTemperatureStatus($0)) }
         modes=withUnsafeBytes(of:fan.mode) { Array($0.bindMemory(to:Int32.self).prefix(Int(fan.count))) }
         targets=withUnsafeBytes(of:fan.target) { Array($0.bindMemory(to:Double.self).prefix(Int(fan.count))) }
     }
@@ -37,7 +38,7 @@ struct FanState {
 }
 
 enum FanPhase:Equatable {
-    case automatic, authorizing, adjusting, manual, restoring, notice(String)
+    case automatic, connecting, adjusting, manual, restoring, notice(String)
 }
 
 @MainActor final class FanControl:ObservableObject {
@@ -48,12 +49,13 @@ enum FanPhase:Equatable {
         guard let sample=last,let info=sample.fanState else { return }
         selection=target ?? info.snapped(sample[.fan] ?? Double(info.range.lowerBound))
     }
+    private let connect:()->Int32
+    init(connect:@escaping ()->Int32=rotorConnect) { self.connect=connect }
     private var lease:FanLease?
     private var timer:Timer?
     private var reason:String?
-    private var canceled=false
     var running:Bool { lease != nil }
-    var busy:Bool { phase == .authorizing || phase == .restoring }
+    var busy:Bool { phase == .connecting || phase == .restoring }
     var onFinish:((Bool)->Void)?
     private var requested=false
     private(set) var last:Sample?
@@ -74,7 +76,17 @@ enum FanPhase:Equatable {
         if (s[.temperature] ?? 0)>=95 || ProcessInfo.processInfo.thermalState.rawValue>=2 {
             return "芯片温度偏高，请使用系统自动调速"
         }
-        if !status.temperaturesReady { return "芯片温度读数不全，暂时无法调速" }
+        switch status.temperatureStatus {
+        case RotorMissingPerformance: return "暂时读不到性能核温度，保持自动调速"
+        case RotorMissingEfficiency: return "暂时读不到能效核温度，保持自动调速"
+        case RotorMissingGPU: return "暂时读不到 GPU 温度，保持自动调速"
+        case RotorSensorsReady: break
+        default:
+            if let failed=s.probes.first(where:{ !$0.value.isFinite }) {
+                return "读不到 \(failed.name) 的温度，暂时无法调速"
+            }
+            return "芯片温度读数不全，暂时无法调速"
+        }
         if status.modes.contains(-1) || !status.targets.allSatisfy(\.isFinite) ||
             s.fans.contains(where:{$0==nil}) { return "风扇读数不全，暂时无法调速" }
         if status.diagnostic == -1 { return "无法确认散热控制状态，暂时无法调速" }
@@ -98,27 +110,37 @@ enum FanPhase:Equatable {
             renew()
             return
         }
-        reason=nil; canceled=false; requested=false
-        let connection=FanLease()
-        phase = .authorizing
+        reason=nil
+        requested=false
+        let channel=connect()
+        guard channel>=0 else {
+            target=nil
+            phase = .notice("调速组件未连接，请检查后台项目")
+            return
+        }
+        phase = .connecting
+        let connection=FanLease(channel)
         lease=connection
-        do {
-            try connection.start { [weak self] code in self?.finished(code) }
-            let pulse=Timer(timeInterval:0.6,repeats:true) { [weak self] _ in
-                Task { @MainActor in self?.renew() }
+        let pulse=Timer(timeInterval:0.6,repeats:true) { [weak self, weak connection] _ in
+            Task { @MainActor in
+                if let connection,self?.lease === connection { self?.renew() }
             }
-            timer=pulse
-            RunLoop.main.add(pulse,forMode:.common)
-        } catch { finished(-1) }
+        }
+        timer=pulse
+        RunLoop.main.add(pulse,forMode:.common)
     }
 
     private func renew() {
-        guard let lease,let target,phase != .restoring else { return }
-        if ProcessInfo.processInfo.thermalState.rawValue>=2 { restore(message:"系统热压力升高"); return }
-        if phase == .authorizing {
-            guard lease.accept() else { return }
+        guard let lease,let target else { return }
+        if let code=lease.readStatus() {
+            guard code==RotorReady && phase == .connecting else {
+                finished(code==RotorReady ? -1:code)
+                return
+            }
             phase = .adjusting
         }
+        if phase == .restoring || phase == .connecting { return }
+        if ProcessInfo.processInfo.thermalState.rawValue>=2 { restore(message:"系统热压力升高"); return }
         guard let last, last.fanState?.temperaturesReady == true else {
             restore(message:"温度读数异常")
             return
@@ -126,10 +148,18 @@ enum FanPhase:Equatable {
         if lease.send(target,probes:last.probes) { requested=true }
         else { restore(message:"调速连接中断") }
     }
+    // Cancelling a pending connection finishes synchronously. AppKit only
+    // needs a deferred reply while a real hand-back is still outstanding.
+    func prepareToQuit()->Bool {
+        restore()
+        return !running
+    }
     func restore(message:String?=nil) {
         guard let lease,phase != .restoring else { return }
-        timer?.invalidate(); timer=nil
-        canceled=phase == .authorizing
+        if phase == .connecting {
+            finished(-2)
+            return
+        }
         phase = .restoring
         reason=message
         lease.release()
@@ -161,11 +191,11 @@ enum FanPhase:Equatable {
     private func complete(_ result:Int) {
         lease=nil
         target=nil
-        switch canceled ? -2:result {
+        switch result {
         case 0:
             if let reason { phase = .notice(reason+"，已恢复自动") }
             else { phase = .automatic }
-        case -2: phase = .notice("已取消授权，未调速")
+        case -2: phase = .notice("已取消调速")
         case 1: phase = .notice("当前硬件不支持手动调速")
         case 2: phase = .notice("其他程序或系统正在控制风扇")
         case 3: phase = .notice("温度偏高，已退出手动调速")
@@ -177,94 +207,46 @@ enum FanPhase:Equatable {
         case 9: phase = .notice("风扇控制权已变更，已停止调速")
         case 10: phase = .notice("系统未允许切换到手动调速")
         case 11: phase = .notice("调速保护程序不可用，已停止调速")
-        default: phase = .notice("调速程序未正常完成，请核对风扇状态")
+        case Int(RotorWrongBuild): phase = .notice("请安装与此版本配套的 RotorFan.pkg")
+        default: phase = .notice("调速组件未响应，请检查后台项目")
         }
         reason=nil
         onFinish?(result != 8)
     }
 }
 
-// A single user-authorized session, with no login item or persistent daemon.
-// The process receives only RPM values over a local connection, never scripts.
+// The app never sends a target until the installed helper acknowledges
+// this build. Keep reading after release to confirm the hand-back result.
 @MainActor private final class FanLease {
-    private var listener:Int32 = -1
-    private var channel:Int32 = -1
-    private let path=FileManager.default.temporaryDirectory.appendingPathComponent("rt-"+UUID().uuidString.prefix(16)).path
-    private let process=Process()
-    private let output=Pipe()
+    private var channel:Int32
+    private var deadline:TimeInterval?
+    init(_ fd:Int32) {
+        channel=fd
+        deadline=ProcessInfo.processInfo.systemUptime+8
+    }
+    deinit { if channel>=0 { close(channel) } }
 
-    static let authorization = """
-    on run argv
-        try
-            return do shell script (item 1 of argv) with administrator privileges
-        on error number -128
-            return "-2"
-        end try
-    end run
-    """
-    private static func quote(_ s:String)->String {
-        "'"+s.replacingOccurrences(of:"'",with:"'\\''")+"'"
-    }
-    static func command(helper:String,digest:String,path:String,pid:Int32) throws -> String {
-        guard digest.count==64,digest.allSatisfy(\.isHexDigit),pid>1 else { throw CocoaError(.fileReadCorruptFile) }
-        // Verify the exact copy being executed, in a directory private to the
-        // authorization session. All paths are data, including the bundle path.
-        return """
-        set -eu
-        umask 077
-        d=$(/usr/bin/mktemp -d /private/tmp/Rotor.XXXXXXXX)
-        trap '/bin/rm -f "$d/RotorFan"; /bin/rmdir "$d"' EXIT
-        /bin/cp -X \(quote(helper)) "$d/RotorFan"
-        sum=$(/usr/bin/shasum -a 256 "$d/RotorFan")
-        test "${sum%% *}" = \(quote(digest))
-        "$d/RotorFan" \(quote(path)) \(pid)
-        """
-    }
-    func start(finished:@escaping @MainActor (Int)->Void) throws {
-        guard let digest=Bundle.main.object(forInfoDictionaryKey:"RotorFanDigest") as? String else {
-            throw CocoaError(.fileReadCorruptFile)
+    func readStatus()->Int? {
+        var byte:UInt8=0
+        let n=recv(channel,&byte,1,MSG_DONTWAIT)
+        if n==1 {
+            deadline=nil
+            return Int(byte)
         }
-        let tool=Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/RotorFan")
-        let command=try Self.command(helper:tool.path,digest:digest,path:path,pid:getpid())
-        listener=rotorListen(path)
-        guard listener>=0 else { throw CocoaError(.fileWriteUnknown) }
-        process.executableURL=URL(fileURLWithPath:"/usr/bin/osascript")
-        process.arguments=["-e",Self.authorization,command]
-        process.standardInput=FileHandle.nullDevice
-        process.standardOutput=output
-        process.standardError=FileHandle.nullDevice
-        let pipe=output
-        process.terminationHandler={ task in
-            let data=pipe.fileHandleForReading.readDataToEndOfFile()
-            let text=String(decoding:data,as:UTF8.self).trimmingCharacters(in:.whitespacesAndNewlines)
-            let result=task.terminationStatus==0 ? (Int(text) ?? -1) : -1
-            Task { @MainActor in finished(result) }
-        }
-        try process.run()
-    }
-    func accept()->Bool {
-        guard listener>=0 else { return false }
-        channel=rotorAccept(listener)
-        if channel<0 { return false }
-        closeListener()
-        return true
+        if n==0 || (errno != EAGAIN && errno != EINTR) { return -1 }
+        if let deadline,ProcessInfo.processInfo.systemUptime>deadline { return -1 }
+        return nil
     }
     func send(_ rpm:Int,probes:[Probe])->Bool {
         let keys=probes.map(\.key)
-        return channel>=0 && rotorCommand(channel,Int32(rpm),keys,UInt32(keys.count))
+        return rotorCommand(channel,Int32(rpm),keys,UInt32(keys.count))
     }
     func release() {
-        if channel>=0 { _=rotorCommand(channel,0,nil,0) }
-        else if process.isRunning { process.terminate() }
-        closeChannel()
-    }
-    private func closeListener() {
-        guard listener>=0 else { return }
-        close(listener); listener = -1
-        unlink(path)
+        _=rotorCommand(channel,0,nil,0)
+        shutdown(channel,SHUT_WR)
+        deadline=ProcessInfo.processInfo.systemUptime+8
     }
     func closeChannel() {
-        closeListener()
         if channel>=0 { close(channel); channel = -1 }
     }
 }

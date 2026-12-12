@@ -1,4 +1,7 @@
 #include "FanGuard.h"
+#include "FanClient.h"
+#include <launch.h>
+#include <poll.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/pwr_mgt/IOPMLib.h>
 #include <IOKit/IOMessage.h>
@@ -28,19 +31,30 @@ static void powerChanged(void *ctx,io_service_t svc,natural_t event,void *token)
 }
 static double clockSeconds(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC)/1e9; }
 
-static int channel(const char *path,pid_t parent) {
-    struct sockaddr_un addr={.sun_family=AF_UNIX};
-    if (parent<=1 || strlcpy(addr.sun_path,path,sizeof(addr.sun_path))>=sizeof(addr.sun_path)) return -1;
-    addr.sun_len=SUN_LEN(&addr);
-    int fd=socket(AF_UNIX,SOCK_STREAM,0);
+// One launchd job owns one session. launchd keeps the listening socket
+// between requests. Do not touch hardware until the app has been verified.
+static int channel(void) {
+    int *fds=NULL;
+    size_t count=0;
+    if (launch_activate_socket("Control",&fds,&count)!=0 || count!=1) return -1;
+    int listener=fds[0];
+    free(fds);
+    struct pollfd item={.fd=listener,.events=POLLIN};
+    int fd=poll(&item,1,1000)>0 ? accept(listener,NULL,NULL) : -1;
+    close(listener);
     if (fd<0) return -1;
-    pid_t peer=0;
-    socklen_t length=sizeof(peer);
-    if (connect(fd,(struct sockaddr*)&addr,addr.sun_len)!=0 ||
-        getsockopt(fd,SOL_LOCAL,LOCAL_PEERPID,&peer,&length)!=0 || peer!=parent) {
-        close(fd);return -1;
+    int one=1;
+    if (setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof one)!=0 || !rotorConsoleUser(fd)) {
+        close(fd); return -1;
     }
-    return fd;
+#ifdef ROTOR_APP_HASH
+    if (rotorCheckClient(fd,CFSTR("identifier \"local.kaede.Rotor\" and cdhash H\"" ROTOR_APP_HASH "\"")))
+        return fd;
+#endif
+    uint8_t denied=RotorWrongBuild;
+    send(fd,&denied,1,MSG_DONTWAIT);
+    close(fd);
+    return -1;
 }
 
 static int run(int fd) {
@@ -69,6 +83,7 @@ static int run(int fd) {
         last=latest.sent/1e9;
         if (now-last>4 || last>clockSeconds()) return FanDisconnected;
         if (stopping) return FanOK;
+        if (!rotorConsoleUser(fd)) return FanDisconnected;
         int result=fanStep(&session,sensors,&latest,now);
         if (result!=FanOK) return result;
     }
@@ -84,9 +99,9 @@ int main(int argc,char **argv) {
         monitorClose(m);
         return result;
     }
-    if (argc!=3) return 1;
-    int fd=channel(argv[1],(pid_t)strtol(argv[2],NULL,10));
-    if (fd<0) return 1;
+    if (argc!=1 || getppid()!=1) return 1;
+    int fd=channel();
+    if (fd<0) return 0;
     signal(SIGHUP,stop); signal(SIGTERM,stop); signal(SIGINT,stop);
     IONotificationPortRef notices=NULL;
     io_object_t notifier=0;
@@ -96,12 +111,14 @@ int main(int argc,char **argv) {
     if (powerPort && notices && sensors) {
         CFRunLoopAddSource(CFRunLoopGetCurrent(),IONotificationPortGetRunLoopSource(notices),kCFRunLoopDefaultMode);
         if (rotorDiagnostic(sensors)==0 && guardStart(argv[0])) session.watch=guardUpdate;
-        result=run(fd);
+        uint8_t ready=RotorReady;
+        result=send(fd,&ready,1,MSG_DONTWAIT)==1 ? run(fd):FanDisconnected;
         if (!fanRestore(&session,sensors)) result=FanRestoreFailed;
         if (!guardFinish(!session.handoff) && result==FanOK) result=FanGuardFailed;
     }
+    uint8_t status=(uint8_t)result;
+    send(fd,&status,1,MSG_DONTWAIT);
     close(fd);
     monitorClose(sensors);
-    printf("%d\n",result);
     return 0;
 }

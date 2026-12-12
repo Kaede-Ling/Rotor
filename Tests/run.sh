@@ -4,6 +4,9 @@ cd "$(dirname "$0")/.."
 out=../../drafts/Rotor/build
 mkdir -p "$out"
 if [[ $1 == Checks ]]; then
+    clang -Wall -Wextra -O2 Tests/ClientIdentity.c -framework Security -framework CoreFoundation -o "$out/ClientIdentity"
+    codesign --force --options runtime --sign - --identifier local.kaede.Rotor.Check "$out/ClientIdentity"
+    "$out/ClientIdentity" "$(codesign -dv --verbose=4 "$out/ClientIdentity" 2>&1 | awk -F= '/^CDHash=/{print $2}')"
     clang -Wall -Wextra -O2 Tests/FanPolicy.c -o "$out/FanPolicy"
     "$out/FanPolicy"
 fi

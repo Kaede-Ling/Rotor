@@ -211,9 +211,8 @@ import SwiftUI
     @objc private func restoreFan() { model.fanControl.restore() }
     @objc private func sleeping() { model.fanControl.restore() }
     func applicationShouldTerminate(_ sender:NSApplication) -> NSApplication.TerminateReply {
-        guard model.fanControl.running else { return .terminateNow }
+        guard !model.fanControl.prepareToQuit() else { return .terminateNow }
         exiting=true
-        model.fanControl.restore()
         return .terminateLater
     }
     func applicationWillTerminate(_ notification: Notification) {

@@ -1,4 +1,4 @@
-#include "Hardware.h"
+#include "Temperature.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -29,6 +29,7 @@ struct Monitor {
     io_connect_t connection;
     Sensor fan[4], power, temp[256], diagnostic;
     bool m4Pro, seenTemperature[256];
+    uint32_t temperatureKeys[256];
     double limit[4];
     int fanCount;
     FanKeys control[4];
@@ -127,8 +128,10 @@ static void discoverTemperatures(Monitor *m) {
         bool efficiency=key[1]=='e' && key[2]=='0' && strchr("4569GHIKLMPQRSTU",key[3]);
         if (!(key[1]=='p'||key[1]=='g'||efficiency||alt)) continue;
         Sensor s=sensor(m,key);
-        if (s.request.command==5 && (s.request.info.type=='flt ' || s.request.info.type=='sp78'))
+        if (s.request.command==5 && (s.request.info.type=='flt ' || s.request.info.type=='sp78')) {
+            m->temperatureKeys[m->n]=s.request.key;
             m->temp[m->n++]=s;
+        }
     }
 }
 
@@ -257,8 +260,9 @@ void monitorRead(Monitor *m, Reading *o) {
     double watts=value(m,&m->power);
     if (watts > 0 && watts < 2000) o->watts = watts;
     o->m4Pro=m->m4Pro;
-    for (int i=0; i<m->n; i++)
-        rotorRecordTemperature(o,m->temp[i].request.key,value(m,m->temp+i),&m->seenTemperature[i]);
+    double temperatures[256];
+    for (int i=0;i<m->n;i++) temperatures[i]=value(m,m->temp+i);
+    rotorCollectTemperatures(o,m->n,m->temperatureKeys,temperatures,m->seenTemperature);
 #ifndef ROTOR_FAN_TOOL
     natural_t count;
     processor_info_array_t data;
@@ -365,28 +369,25 @@ ModeResult rotorSetTarget(Monitor *m,int index,int32_t rpm,bool handoff,uint64_t
 #include <fcntl.h>
 #include <unistd.h>
 
-// The unprivileged app listens in its private temporary directory. Only the
-// administrator-authorized process can receive the short-lived RPM lease.
-int rotorListen(const char *path) {
+#include <sys/stat.h>
+static const char servicePath[]="/var/run/local.kaede.Rotor.Fan.sock";
+bool rotorServiceAvailable(void) {
+    struct stat info;
+    return lstat(servicePath,&info)==0 && S_ISSOCK(info.st_mode) && info.st_uid==0;
+}
+
+int rotorConnect(void) {
+    if (!rotorServiceAvailable()) return -1;
     struct sockaddr_un addr={.sun_family=AF_UNIX};
-    if (strlcpy(addr.sun_path,path,sizeof(addr.sun_path))>=sizeof(addr.sun_path)) return -1;
+    strlcpy(addr.sun_path,servicePath,sizeof(addr.sun_path));
     addr.sun_len=SUN_LEN(&addr);
     int fd=socket(AF_UNIX,SOCK_STREAM,0);
     if (fd<0) return -1;
-    if (fcntl(fd,F_SETFD,FD_CLOEXEC)<0 || fcntl(fd,F_SETFL,O_NONBLOCK)<0 ||
-        bind(fd,(struct sockaddr*)&addr,addr.sun_len)!=0 || listen(fd,1)!=0) {
-        close(fd); return -1;
-    }
-    return fd;
-}
-
-int rotorAccept(int listener) {
-    int fd=accept(listener,NULL,NULL);
-    if (fd<0) return -1;
     uid_t uid; gid_t gid; int one=1;
-    if (getpeereid(fd,&uid,&gid)!=0 || uid!=0 ||
+    if (fcntl(fd,F_SETFD,FD_CLOEXEC)<0 || fcntl(fd,F_SETFL,O_NONBLOCK)<0 ||
         setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof(one))!=0 ||
-        fcntl(fd,F_SETFD,FD_CLOEXEC)<0 || fcntl(fd,F_SETFL,O_NONBLOCK)<0) {
+        connect(fd,(struct sockaddr*)&addr,addr.sun_len)!=0 ||
+        getpeereid(fd,&uid,&gid)!=0 || uid!=0) {
         close(fd); return -1;
     }
     return fd;

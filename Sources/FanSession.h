@@ -80,12 +80,14 @@ static int fanCheck(Monitor *m, const Reading *r, FanSession *session, const Fan
     if (f->count!=r->fanCount ||
         rpm<f->minimum || rpm>f->maximum || rpm<=0) return FanUnsupported;
     if (r->hottest>=95) return FanThermal;
-    if (!rotorFanTemperaturesReady(r) || !request->probeCount || request->probeCount>r->probes)
+    if (!rotorFanTemperaturesReady(r) || !request->probeCount || request->probeCount>256)
         return FanSensor;
     for (uint32_t i=0;i<request->probeCount;i++) {
         uint32_t j=0;
         while (j<r->probes && r->keys[j]!=request->keys[i]) j++;
-        if (j==r->probes) return FanSensor;
+        // The two independent SMC scans can straddle a normal bank switch.
+        // Only the helper's own complete scan can certify coverage.
+        if (j==r->probes && !rotorCoveredByOtherBank(r,request->keys[i])) return FanSensor;
     }
     return FanOK;
 }

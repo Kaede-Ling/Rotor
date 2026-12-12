@@ -118,6 +118,58 @@ import Foundation
         controllable.control.mode.1=1; controllable.control.target.1=1800
         expect(FanState(controllable)?.matches(1800,measured:[1800,nil])==false &&
                FanState(controllable)?.matches(1800,measured:[1800,1810])==true,"双扇均达到目标才显示手动")
+        var readyDevice=controllable
+        readyDevice.control.mode=(0,0,0,0)
+        readyDevice.fans=(0,0,0,0)
+        let sessionSample=fixture(readyDevice)
+        // A real local socket, no connection to launchd or to any hardware.
+        var peers=[Int32](repeating:-1,count:2)
+        let sessions=FanControl(connect:{
+            precondition(socketpair(AF_UNIX,SOCK_STREAM,0,&peers)==0)
+            return peers[0]
+        })
+        func reply(_ status:Int) {
+            var byte=UInt8(status)
+            precondition(send(peers[1],&byte,1,0)==1)
+        }
+        func received()->Int32? {
+            var cmd=FanCommand()
+            let size=MemoryLayout<FanCommand>.size
+            return recv(peers[1],&cmd,size,MSG_DONTWAIT)==size ? cmd.rpm:nil
+        }
+        func waitUntil(_ ready:()->Bool) {
+            let end=Date().addingTimeInterval(3)
+            while !ready() && Date()<end { RunLoop.main.run(until:Date().addingTimeInterval(0.02)) }
+        }
+        sessions.observe(sessionSample)
+        for _ in 0..<2 {
+            sessions.apply(1800)
+            expect(sessions.phase == .connecting && received()==nil,"调速组件确认前不发送转速")
+            reply(RotorReady)
+            waitUntil { sessions.phase != .connecting }
+            expect(received()==1800 && sessions.phase == .adjusting,"新会话复用已安装组件")
+            sessions.apply(1900)
+            expect(received()==1900,"同一会话调整转速")
+            expect(!sessions.prepareToQuit(),"已发出调速命令时要等交还确认再退出")
+            expect(received()==0 && sessions.phase == .restoring,"等待组件核对自动调速")
+            reply(0)
+            waitUntil { !sessions.running }
+            expect(sessions.phase == .automatic && !sessions.running,"收到交还结果才结束")
+            close(peers[1])
+        }
+        sessions.apply(1800)
+        reply(RotorWrongBuild)
+        waitUntil { !sessions.running }
+        expect(!sessions.running && received()==nil && sessions.phase == .notice("请安装与此版本配套的 RotorFan.pkg"),
+               "组件版本不符不发送调速命令")
+        close(peers[1])
+        sessions.apply(1800)
+        expect(sessions.prepareToQuit() && !sessions.running && received()==nil,"连接中退出可同步完成，不先回复再等待")
+        close(peers[1])
+        sessions.apply(1800)
+        close(peers[1])
+        waitUntil { !sessions.running }
+        expect(!sessions.running && sessions.target==nil,"握手断开后可重新操作")
         var m4=controllable
         m4.m4Pro=true
         m4.fans=(0,0,0,0); m4.rpm=0
@@ -135,6 +187,16 @@ import Foundation
         m4.control.mac168=true
         expect(FanState(m4)?.needsHandoff==true && FanState(m4)?.systemManaged==true,
                "Mac16,8 模式 3 需要临时切换散热控制")
+        var missing=m4
+        missing.keys.0=0x54707830
+        expect(selection.unavailable(fixture(missing))?.contains("性能核")==true,"仅剩汇总值时指出缺少性能核温度")
+        missing=m4
+        missing.keys.1=0x54703042
+        expect(selection.unavailable(fixture(missing))?.contains("GPU")==true,"明确提示缺少 GPU 温度")
+        missing=m4
+        missing.keys.2=0x54703042
+        expect(selection.unavailable(fixture(missing))?.contains("能效核")==true,"明确提示缺少能效核温度")
+        expect(selection.unavailable(fixture(m4))==nil,"缺读恢复后自动解除温度限制")
         m4.control.diagnostic=1
         expect(FanState(m4)?.systemManaged==false && selection.unavailable(fixture(m4)) != nil,
                "Mac16,8 仍在诊断状态时不误报自动，不开启第二个会话")

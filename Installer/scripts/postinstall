@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+# Nothing to bootstrap on another startup volume. An already loaded job
+# launches the updated executable on demand. Never stop an active session.
+[ "$3" = / ] || exit 0
+label=local.kaede.Rotor.Fan
+if ! /bin/launchctl print "system/$label" >/dev/null 2>&1; then
+    /bin/launchctl bootstrap system "/Library/LaunchDaemons/$label.plist"
+fi

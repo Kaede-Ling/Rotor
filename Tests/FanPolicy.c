@@ -1,6 +1,7 @@
 // Fake SMC only. No IOKit calls or administrator privileges.
 #define ROTOR_FAN_TOOL
 #include "../Sources/FanGuard.h"
+#include "../Sources/Temperature.h"
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
@@ -115,6 +116,204 @@ static Monitor m4Pro(void) {
     }
     return m;
 }
+static void checkTemperatureBanks(void) {
+    // Both M4 Pro layouts, deliberately out of directory order. One active
+    // bank, 15 offset triplets and six unused cluster summaries in the other.
+    const char *codes[]={"01245689ACDEGHIKLMOPQSTUWXYabcdefgiklmnoqtuvw",
+                         "ijkmnoqtuvwxyz", "0123456789ABCDEGIJKLMNOQRSTUVWX", "01234589ABCD"};
+    uint32_t keys[130]={0};
+    for (int row=0;row<4;row++) {
+        for (int i=0;codes[row][i];i++) {
+            uint32_t key='Tp00'+("012x"[row]-'0')*256+codes[row][i]-'0';
+            int slot=rotorM4Slot(key);
+            assert(slot>=0 && slot<102 && !keys[101-slot]);
+            keys[101-slot]=key;
+        }
+    }
+    for (int i=0;i<102;i++) assert(keys[i]);
+    for (int i=0;i<6;i++) keys[102+i]='Te00'+"456RST"[i]-'0';
+    for (int i=0;i<22;i++) keys[108+i]='Tg00'+i;
+    for (int bank=0;bank<2;bank++) {
+        bool seen[130]={0};
+        double raw[130];
+        for (int pass=0;pass<8;pass++) {
+            Reading r={.m4Pro=true,.hottest=NAN};
+            for (int i=0;i<130;i++) raw[i]=58;
+            for (int i=0;i<51;i++) {
+                const double offsets[]={1.5,2.1999998,3.4,5.2};
+                raw[101-bank*51-i]=(pass>=3 && pass<=5) ? 40 : i>=45 ? 0 :
+                    i%3==0 ? -4 : i%3==1 ? offsets[(i/3)%4] : 0;
+            }
+            int middle=100-bank*51;
+            if (pass==1 || pass==4) raw[middle+1]=NAN;
+            if (pass==6) raw[middle]=97;
+            if (pass==7) raw[101-(1-bank)*51-2]=0; // a real loss in the active bank
+            raw[101-(1-bank)*51]=40;
+            rotorCollectTemperatures(&r,130,keys,raw,seen);
+            if (pass==1 || pass==4) {
+                assert(!rotorFanTemperaturesReady(&r) && !seen[middle]);
+            } else if (pass<6) {
+                assert(r.probes==79 && r.hottest==58 && rotorFanTemperaturesReady(&r));
+                for (unsigned i=0;i<r.probes;i++) assert(r.temperatures[i]>=40);
+                Monitor m=fixture();
+                r.control=m.reading.control; r.fanCount=2;
+                m.reading=r;
+                FanSession session={0};
+                assert(step(&session,&m,2400,0)==FanOK && m.writes==2);
+                assert(fanRestore(&session,&m));
+            } else if (pass==6) {
+                assert(r.probes==80 && r.hottest==97 && seen[middle]);
+            } else assert(!rotorFanTemperaturesReady(&r));
+        }
+    }
+    // A single persistent monitor. Send the app's previous sample to a
+    // helper which can already be reading the other bank.
+    for (int bank=0;bank<2;bank++) {
+        bool seen[130]={0};
+        FanCommand previous={0},both={0};
+        Monitor m=fixture();
+        FanSession session={0};
+        for (int pass=0;pass<10;pass++) {
+            Reading r={.m4Pro=true,.hottest=NAN,.control=m.reading.control,.fanCount=2};
+            double raw[130];
+            for (int i=0;i<130;i++) raw[i]=61;
+            int base=101-bank*51,other=101-(1-bank)*51;
+            if (pass==1) {
+                for (int i=0;i<51;i++) raw[other-i]=40;
+            } else if (pass>=2 && pass<=8) {
+                for (int i=0;i<51;i++)
+                    raw[base-i]=i>=45 ? 0:i%3==0 ? -4:i%3==1 ? 3.4:0;
+                if (pass==3 || pass==6) {
+                    raw[base-2]=pass==6 ? 96:73;
+                    raw[base-3]=42; raw[base-4]=49; raw[base-5]=54;
+                    raw[base-6]=41; raw[base-7]=47; raw[base-8]=58;
+                }
+                if (pass==4) raw[other-1]=0;
+                if (pass==5) raw[base-1]=NAN;
+                if (pass==7) raw[base-8]=NAN;
+                if (pass==8) raw[other-40]=NAN;
+            }
+            rotorCollectTemperatures(&r,130,keys,raw,seen);
+            if (!pass) both=previous=commandFor(&r,2400);
+            m.reading=r;
+            int check=fanCheck(&m,&r,&session,&previous);
+            if (pass>=4 && pass<=8) {
+                assert(check==(pass==6 ? FanThermal:FanSensor));
+                assert(pass!=6 || r.hottest==96);
+                continue;
+            }
+            assert(r.probes==(pass==0 || pass==9 ? 130:pass==3 ? 86:79));
+            assert(pass!=3 || r.hottest==73);
+            assert(check==FanOK && fanCheck(&m,&r,&session,&both)==FanOK);
+            FanCommand bad=both;
+            bad.keys[0]='TpZZ';
+            assert(fanCheck(&m,&r,&session,&bad)==FanSensor);
+            previous=commandFor(&r,2400);
+        }
+    }
+    puts("通过  同一进程下正常切组、部分切组与组件错时复核，真实缺读、陌生编号和过热仍阻止调速");
+    // Report 5 has both parked triplets and isolated -4 values from startup.
+    // A subsequent loss of just Tp0W must fail, even on a fresh helper scan.
+    {
+        Monitor m=fixture();
+        bool seen[130]={0}, helper[130]={0};
+        FanCommand previous={0};
+        FanSession session={0};
+        for (int pass=0;pass<3;pass++) {
+            double raw[130];
+            for (int i=0;i<130;i++) raw[i]=51;
+            for (int i=0;i<51;i++)
+                raw[101-i]=i>=45 ? 0:i%3==0 ? -4:i%3==1 ? 2.2:0;
+            int w=101-rotorM4Slot('Tp0W');
+            raw[w]=pass ? -4:34; raw[w-1]=42; raw[w-2]=43;
+            raw[101-rotorM4Slot('Tp0q')]=44; raw[101-rotorM4Slot('Tp0t')]=46;
+            Reading r={.m4Pro=true,.hottest=NAN,.control=m.reading.control,.fanCount=2};
+            rotorCollectTemperatures(&r,130,keys,raw,pass==2 ? helper:seen);
+            assert(rotorFanTemperaturesReady(&r)==(pass!=1));
+            if (!pass) previous=commandFor(&r,2400);
+            m.reading=r;
+            assert(fanCheck(&m,&r,&session,&previous)==(pass ? FanSensor:FanOK));
+        }
+    }
+    puts("通过  部分切组时单个活跃通道变为 −4，应用和刚启动的组件均拒绝调速");
+    // One triplet is still finishing its transition. Its last live value
+    // can land on 40 without the rest of the bank being a flat set of 40s.
+    {
+        bool seen[130]={0};
+        FanCommand previous={0};
+        Monitor m=fixture();
+        FanSession session={0};
+        for (int pass=0;pass<3;pass++) {
+            double raw[130];
+            for (int i=0;i<130;i++) raw[i]=57;
+            for (int i=0;i<51;i++)
+                raw[101-i]=i>=45 ? 0:i%3==0 ? -4:i%3==1 ? 2.2:0;
+            raw[101-rotorM4Slot('Tp0c')]=pass==0 ? 41.9:pass==1 ? 40:0;
+            Reading r={.m4Pro=true,.hottest=NAN,.control=m.reading.control,.fanCount=2};
+            rotorCollectTemperatures(&r,130,keys,raw,seen);
+            assert(r.probes==(pass==2 ? 79:80));
+            if (pass==1) {
+                bool found=false;
+                for (unsigned i=0;i<r.probes;i++)
+                    if (r.keys[i]=='Tp0c' && r.temperatures[i]==40) found=true;
+                assert(found);
+            }
+            m.reading=r;
+            if (pass) assert(fanCheck(&m,&r,&session,&previous)==FanOK);
+            previous=commandFor(&r,2400);
+        }
+    }
+    puts("通过  部分切组时最后一项有效温度从 41.9 降到 40 仍可见，完整闲置后正常交接");
+    // An incomplete SMC directory is not the same as a failed value read.
+    // Keep the other bank parked and omit one key of a flat bank.
+    for (int bank=0;bank<2;bank++) {
+        for (int missing=0;missing<45;missing++) {
+            uint32_t subset[130];
+            double raw[130];
+            bool seen[130]={0};
+            unsigned n=0;
+            for (int i=0;i<130;i++) {
+                int slot=rotorM4Slot(keys[i]);
+                if (slot==bank*51+missing) continue;
+                subset[n]=keys[i];
+                raw[n++]=slot<0 ? 53 : slot/51==bank ? 40:0;
+            }
+            Reading partial={.m4Pro=true,.hottest=NAN};
+            rotorCollectTemperatures(&partial,n,subset,raw,seen);
+            assert(partial.probes==28 && rotorTemperatureStatus(&partial)==RotorMissingPerformance);
+        }
+    }
+    puts("通过  逐一模拟两组性能核通道枚举漏项，未启用的 40 °C 不会被当作实测温度");
+    uint32_t small[]={'Tp01','Tp00','Tp02','Te05','Tg04','Tpx0'};
+    double values[]={2.2,-4,0,48,54,52};
+    bool seen[6]={0};
+    Reading r={.m4Pro=true,.hottest=NAN};
+    rotorCollectTemperatures(&r,6,small,values,seen);
+    assert(r.probes==3 && rotorTemperatureStatus(&r)==RotorMissingPerformance);
+    Monitor m=fixture();
+    r.control=m.reading.control; r.fanCount=2;
+    m.reading=r;
+    FanSession session={0};
+    assert(step(&session,&m,2400,0)==FanSensor && !m.writes && !m.starts);
+    r=(Reading){.m4Pro=true,.hottest=NAN};
+    values[0]=2.2;values[1]=NAN;values[2]=67;
+    rotorCollectTemperatures(&r,6,small,values,seen);
+    assert(r.probes==6 && !rotorFanTemperaturesReady(&r) && r.hottest==67);
+    r=(Reading){.hottest=NAN};values[1]=-4;values[0]=2.2;
+    rotorCollectTemperatures(&r,6,small,values,seen);
+    assert(r.probes==6 && r.temperatures[0]>2 && !rotorFanTemperaturesReady(&r));
+    r=(Reading){.m4Pro=true,.hottest=NAN};
+    bool fresh=false;
+    rotorRecordTemperature(&r,'Te04',51,&fresh);
+    rotorRecordTemperature(&r,'Tg04',48,&fresh);
+    rotorRecordTemperature(&r,'Tp0d',54,&fresh);
+    rotorRecordTemperature(&r,'Tp2I',51,&fresh);
+    assert(rotorTemperatureStatus(&r)==RotorMissingPerformance);
+    rotorRecordTemperature(&r,'Tp0c',40,&fresh);
+    assert(rotorTemperatureStatus(&r)==RotorMissingPerformance);
+    puts("通过  M4 Pro 两组通道交替、偏移量、整组 40 °C、恢复读数、丢失读数和其他芯片隔离");
+}
+
 static void checkM4Pro(void) {
     Monitor m=m4Pro();
     FanSession s={0};
@@ -422,6 +621,7 @@ int main(int argc,char **argv) {
         if (m.diagnosticReads==1) return m.ends || m.releases;
         return !(m.releases==3 && m.ends==1 && !m.reading.control.diagnostic);
     }
+    checkTemperatureBanks();
     checkHandoff(argv[0]);
     checkM4Pro();
     Monitor m=fixture();

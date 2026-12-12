@@ -14,12 +14,6 @@ swift=(swiftc -swift-version 5 -sdk "$sdk" -target arm64-apple-macos26.0 -O)
 clang -O2 -Wall -Wextra -isysroot "$sdk" -target arm64-apple-macos26.0 -c Sources/Hardware.c -o "$build/Hardware.o"
 "${swift[@]}" -import-objc-header Sources/Hardware.h Sources/*.swift "$build/Hardware.o" -framework IOKit -framework CoreFoundation -o "$bundle/Contents/MacOS/Rotor"
 cp Info.plist "$bundle/Contents/"
-helper="$bundle/Contents/Helpers/RotorFan"
-mkdir -p "$bundle/Contents/Helpers"
-clang -O2 -Wall -Wextra -isysroot "$sdk" -target arm64-apple-macos26.0 -DROTOR_FAN_TOOL Sources/Hardware.c Sources/FanTool.c -framework IOKit -framework CoreFoundation -o "$helper"
-codesign --force --sign - "$helper"
-digest="$(shasum -a 256 "$helper" | cut -d ' ' -f 1)"
-plutil -insert RotorFanDigest -string "$digest" "$bundle/Contents/Info.plist"
 cp Sources/Optics.metal "$resources/"
 if [[ ! -f "$resources/Rotor.icns" || Sources/Optics.metal -nt "$resources/Rotor.icns" || Sources/Motion.swift -nt "$resources/Rotor.icns" || Tests/Render.swift -nt "$resources/Rotor.icns" ]]; then
     "${swift[@]}" -parse-as-library Sources/Motion.swift Tests/Render.swift -o "$build/render"
@@ -33,5 +27,27 @@ if [[ ! -f "$resources/Rotor.icns" || Sources/Optics.metal -nt "$resources/Rotor
     iconutil -c icns "$setdir" -o "$resources/Rotor.icns"
 fi
 plutil -lint "$bundle/Contents/Info.plist"
-codesign --force --sign - "$bundle"
+# Remove the obsolete embedded helper when rebuilding an older output.
+rm -f "$bundle/Contents/Helpers/RotorFan"
+codesign --force --options runtime --sign - "$bundle"
 codesign --verify --strict "$bundle"
+hash=$(codesign -dv --verbose=4 "$bundle" 2>&1 | awk -F= '/^CDHash=/{print $2}')
+[[ "$hash" =~ ^[0-9a-f]{40}$ ]]
+label=local.kaede.Rotor.Fan
+stage=$(mktemp -d "$build/package.XXXXXXXX")
+trap 'rm -rf "$stage"' EXIT
+umask 022
+chmod 755 "$stage"
+library="$stage/Library"
+mkdir -p "$library/PrivilegedHelperTools" "$library/LaunchDaemons"
+helper="$library/PrivilegedHelperTools/$label"
+clang -O2 -Wall -Wextra -isysroot "$sdk" -target arm64-apple-macos26.0 \
+    -DROTOR_FAN_TOOL -DROTOR_APP_HASH=\"$hash\" Sources/Hardware.c Sources/FanTool.c \
+    -framework IOKit -framework CoreFoundation -framework Security -o "$helper"
+codesign --force --options runtime --sign - "$helper"
+codesign --verify --strict "$helper"
+plutil -lint "Installer/$label.plist"
+install -m 644 "Installer/$label.plist" "$library/LaunchDaemons/$label.plist"
+pkgbuild --root "$stage" --ownership recommended --install-location / \
+    --identifier "$label" --version "$(plutil -extract CFBundleVersion raw Info.plist)" \
+    --scripts Installer/scripts "$out/RotorFan.pkg"

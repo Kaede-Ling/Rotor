@@ -380,7 +380,7 @@ private struct ProbeDetails: View {
                 HStack {
                     Text(name).fontWeight(.bold)
                     Spacer()
-                    Text("\(probes.count) 个探头").foregroundStyle(.secondary)
+                    Text("\(probes.filter { $0.value.isFinite }.count) 项读数").foregroundStyle(.secondary)
                 }
                 HStack(spacing:3) {
                     Text(hover == nil && picked == nil ? "最高" : picked != nil && picked==active?.key ? "锁定" : "查看")
@@ -628,9 +628,17 @@ private struct FanPanel:View {
     let compact:Bool
     private var current:Sample? { model.history.last }
 
+    private var componentIssue:String? {
+        if control.running || rotorServiceAvailable() { return nil }
+        if FileManager.default.fileExists(atPath:"/Library/LaunchDaemons/local.kaede.Rotor.Fan.plist") {
+            return "组件未启动，请在系统设置中检查 Rotor 后台项目"
+        }
+        return "首次调速请安装随附的 RotorFan.pkg"
+    }
+
     private var message:String {
         switch control.phase {
-        case .authorizing: return "等待管理员授权"
+        case .connecting: return "正在连接调速组件"
         case .adjusting: return "正在核对实测转速"
         case .restoring: return "正在恢复自动调速"
         case .notice(let text): return text
@@ -643,7 +651,7 @@ private struct FanPanel:View {
             if let sample=current,let status=sample.fanState {
                 let range=status.range
                 let rpm=control.selection ?? control.target ?? status.snapped(sample[.fan] ?? 0)
-                let blocked=control.unavailable(sample)
+                let blocked=control.unavailable(sample) ?? componentIssue
                 let editable=blocked==nil && !control.busy && model.inspected==nil
                 HStack {
                     Text("目标 \(String(rpm)) RPM").fontWeight(.semibold)
@@ -664,11 +672,11 @@ private struct FanPanel:View {
                 }.monospacedDigit().foregroundStyle(.secondary)
                 HStack(spacing:8) {
                     Button("返回") { model.adjustingFan=false }
-                    if control.running && control.phase != .authorizing {
+                    if control.running && control.phase != .connecting {
                         Button("恢复自动") { control.restore() }.disabled(control.phase == .restoring)
                     }
                     Spacer()
-                    if control.phase == .authorizing {
+                    if control.phase == .connecting {
                         Button("取消") { control.restore() }
                     } else {
                         Button("应用") { control.apply(rpm) }
@@ -699,9 +707,8 @@ private struct FanPanel:View {
         if let blocked { return blocked }
         switch control.phase {
         case .automatic:
-            if sample.fanState?.diagnostic != nil { return "授权后，Rotor 会临时接管两枚风扇的散热控制" }
-            let prefix=sample.fanCount>1 ? "\(sample.fanCount) 枚风扇同步调速":"系统自动"
-            return prefix+" · 应用时需管理员授权"
+            if sample.fanState?.diagnostic != nil { return "应用后，Rotor 会临时接管两枚风扇的散热控制" }
+            return sample.fanCount>1 ? "\(sample.fanCount) 枚风扇同步调速":"系统自动"
         case .adjusting where sample.fanState?.needsHandoff==true: return "正在等待系统交出风扇控制权"
         case .manual: return "手动 "+String(control.target ?? 0)+" RPM · 退出或休眠时恢复自动"
         default: return message

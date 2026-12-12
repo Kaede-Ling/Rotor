@@ -10,7 +10,7 @@
 #include <sys/time.h>
 #include <errno.h>
 
-// Both endpoints are in the temporary authorized copy. No paths, commands,
+// Both endpoints run the same installed helper. No paths, commands,
 // or target speeds cross this socket. Zero disarms, 1..4 encode the two
 // channels to release if the controller dies or stops renewing. A separate
 // opening state covers a write that is not yet visible in the hardware.
