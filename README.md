@@ -1,13 +1,23 @@
 # Rotor 1.8.1
 
-在 Apple 芯片 Mac 的菜单栏查看 CPU、GPU、内存、温度、功耗和风扇转速。拖动曲线可回看最近 5 分钟的读数。所有数据都在本机采集。
+在 Mac 菜单栏实时查看 CPU、GPU、内存、芯片温度、整机功耗和风扇转速。转动 3D 模型查看细节，拖动曲线回看最近 5 分钟的变化。部分机型支持手动调速。所有读数都在本机采集。
 
-[观看 23.5 秒演示](#演示视频) · [从源码运行](#从源码运行) · [使用说明](#使用)
+**[下载 Rotor 1.8.1（DMG）](https://github.com/Kaede-Ling/Rotor/releases/download/v1.8.1/Rotor-1.8.1-arm64.dmg)** · 适用于 Apple 芯片 Mac，需 macOS 26 或更高版本
+
+[安装说明](#安装) · [观看 23.5 秒演示](#演示视频) · [使用说明](#使用) · [从源码运行](#从源码运行)
 
 <p align="center">
   <img src=".github/images/fan-panel.webp" width="36%" alt="Rotor 菜单栏面板，显示风扇模型、实时转速和六项性能读数">
   <img src=".github/images/cpu-window.webp" width="61%" alt="Rotor 完整窗口，显示 CPU 核心分组、各项性能曲线和最近一分钟的 CPU 占用">
 </p>
+
+## 安装
+
+如果正在使用旧版，请先恢复自动调速并退出 Rotor。打开下载的 DMG，把 Rotor 拖到“应用程序”文件夹，再从那里启动。点击菜单栏里的 Rotor 图标即可查看读数。
+
+此版本未使用开发者 ID 证书签名，也未经 Apple 公证。若 macOS 阻止打开，请查看 [Apple 的安全提示](https://support.apple.com/zh-cn/102445)。
+
+查看读数无需管理员权限。首次[手动调速](#手动调速)时，点“启用调速”并按系统提示授权即可安装内置组件。拖动滑块选好转速，点“应用”后才会生效。
 
 ## 演示视频
 
@@ -23,8 +33,6 @@ https://github.com/user-attachments/assets/94ea8ad7-44a8-46f3-87d7-f136b830f80a
 bash build.sh "$PWD/.build"
 open "$PWD/.build/Rotor.app"
 ```
-
-启动后在菜单栏打开 Rotor。只查看读数，直接使用 Rotor.app 即可，无需管理员权限。调速组件已内置在 Rotor.app 中。首次使用前请阅读[手动调速](#手动调速)的限制。
 
 ## 使用
 
