@@ -47,10 +47,12 @@ static int channel(void) {
     if (setsockopt(fd,SOL_SOCKET,SO_NOSIGPIPE,&one,sizeof one)!=0 || !rotorConsoleUser(fd)) {
         close(fd); return -1;
     }
-#ifdef ROTOR_APP_HASH
-    if (rotorCheckClient(fd,CFSTR("identifier \"local.kaede.Rotor\" and cdhash H\"" ROTOR_APP_HASH "\"")))
-        return fd;
-#endif
+    CFStringRef rule=rotorClientRule("/Library/PrivilegedHelperTools/local.kaede.Rotor.Fan.cdhash");
+    if (rule) {
+        bool accepted=rotorCheckClient(fd,rule);
+        CFRelease(rule);
+        if (accepted) return fd;
+    }
     uint8_t denied=RotorWrongBuild;
     send(fd,&denied,1,MSG_DONTWAIT);
     close(fd);

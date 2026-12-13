@@ -38,24 +38,62 @@ struct FanState {
 }
 
 enum FanPhase:Equatable {
-    case automatic, connecting, adjusting, manual, restoring, notice(String)
+    case automatic, connecting, adjusting, manual, restoring, unconfirmed, notice(String)
 }
 
 @MainActor final class FanControl:ObservableObject {
     @Published private(set) var phase:FanPhase = .automatic
     @Published private(set) var target:Int?
     @Published var selection:Int?
+    @Published private(set) var preparing=false
+    @Published private(set) var setupError:String?
+    @Published private(set) var component:FanComponent = .missing
+    private let detect:()->FanComponent
+    // The running service may reject a client even when its files look current.
+    private var pairingRejected=false
+
+    func refreshComponent() {
+        let detected=detect()
+        let state:FanComponent=pairingRejected && detected == .ready ? .outdated:detected
+        if component != state {
+            setupError=nil
+            component=state
+        }
+    }
     func prepareSelection() {
+        refreshComponent()
         guard let sample=last,let info=sample.fanState else { return }
         selection=target ?? info.snapped(sample[.fan] ?? Double(info.range.lowerBound))
     }
     private let connect:()->Int32
-    init(connect:@escaping ()->Int32=rotorConnect) { self.connect=connect }
+    init(connect:@escaping ()->Int32=rotorConnect,detect:@escaping ()->FanComponent={ .current }) {
+        self.connect=connect
+        self.detect=detect
+    }
+    // Installer authorization never implies permission to change RPM.
+    func enable(open:@escaping @MainActor () async throws -> Void=FanInstaller.open) {
+        refreshComponent()
+        guard component.action != nil,!running,!busy else { return }
+        phase = .automatic
+        setupError=nil
+        preparing=true
+        Task {
+            do {
+                try await open()
+                pairingRejected=false
+            }
+            catch is CancellationError { /* Leave the same action available. */ }
+            catch FanInstaller.Failure.invalidApp { setupError="无法验证调速组件，请重新下载 Rotor" }
+            catch { setupError="调速组件安装失败，请重试" }
+            preparing=false
+            refreshComponent()
+        }
+    }
     private var lease:FanLease?
     private var timer:Timer?
     private var reason:String?
     var running:Bool { lease != nil }
-    var busy:Bool { phase == .connecting || phase == .restoring }
+    var busy:Bool { preparing || phase == .connecting || phase == .restoring || phase == .unconfirmed }
     var onFinish:((Bool)->Void)?
     private var requested=false
     private(set) var last:Sample?
@@ -102,6 +140,10 @@ enum FanPhase:Equatable {
     }
 
     func apply(_ rpm:Int) {
+        if !running {
+            refreshComponent()
+            guard component == .ready else { return }
+        }
         guard !busy,let sample=last,let info=sample.fanState,
               info.range.contains(rpm),unavailable(sample)==nil else { return }
         target=rpm
@@ -203,11 +245,14 @@ enum FanPhase:Equatable {
         case 5: phase = .notice("系统未接受目标转速，已退出手动调速")
         case 6: phase = .notice("实测转速未跟上目标，已恢复自动")
         case 7: phase = .notice("调速连接中断，已退出手动调速")
-        case 8: phase = .notice("未能确认自动调速，请重启 Mac")
+        case 8: phase = .unconfirmed
         case 9: phase = .notice("风扇控制权已变更，已停止调速")
         case 10: phase = .notice("系统未允许切换到手动调速")
         case 11: phase = .notice("调速保护程序不可用，已停止调速")
-        case Int(RotorWrongBuild): phase = .notice("请安装与此版本配套的 RotorFan.pkg")
+        case Int(RotorWrongBuild):
+            pairingRejected=true
+            refreshComponent()
+            phase = .automatic
         default: phase = .notice("调速组件未响应，请检查后台项目")
         }
         reason=nil

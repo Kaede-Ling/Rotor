@@ -17,7 +17,23 @@ int main(int argc,char **argv) {
     int fd=accept(listener,NULL,NULL);
     assert(fd>=0);
     unlink(addr.sun_path);
+    unsigned char hash[20];
+    for (int i=0;i<20;i++) assert(sscanf(argv[1]+2*i,"%2hhx",&hash[i])==1);
+    CFStringRef actual=rotorRuleForHash(hash);
+    CFStringRef expected=CFStringCreateWithFormat(NULL,NULL,
+        CFSTR("identifier \"local.kaede.Rotor\" and cdhash H\"%s\""),argv[1]);
+    assert(CFEqual(actual,expected));
+    CFRelease(actual); CFRelease(expected);
+    assert(!rotorClientRule(addr.sun_path));
+    int pin=open(addr.sun_path,O_CREAT|O_WRONLY|O_EXCL,0600);
+    assert(pin>=0 && write(pin,hash,sizeof hash)==sizeof hash);
+    assert(fchmod(pin,0666)==0 && !rotorClientRule(addr.sun_path));
+    assert(fchmod(pin,0644)==0);
+    if (geteuid()!=0) assert(!rotorClientRule(addr.sun_path));
+    assert(ftruncate(pin,19)==0 && !rotorClientRule(addr.sun_path));
+    close(pin);unlink(addr.sun_path);
     rmdir(folder);
+    puts("通过  核对 20 字节配对摘要，拒绝缺失、非系统所有、可改写或长度异常的配对文件");
     CFStringRef rule=CFStringCreateWithFormat(NULL,NULL,
         CFSTR("identifier \"local.kaede.Rotor.Check\" and cdhash H\"%s\""),argv[1]);
     assert(rotorCheckClient(fd,rule));

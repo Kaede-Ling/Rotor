@@ -127,7 +127,7 @@ import Foundation
         let sessions=FanControl(connect:{
             precondition(socketpair(AF_UNIX,SOCK_STREAM,0,&peers)==0)
             return peers[0]
-        })
+        },detect:{ .ready })
         func reply(_ status:Int) {
             var byte=UInt8(status)
             precondition(send(peers[1],&byte,1,0)==1)
@@ -141,6 +141,71 @@ import Foundation
             let end=Date().addingTimeInterval(3)
             while !ready() && Date()<end { RunLoop.main.run(until:Date().addingTimeInterval(0.02)) }
         }
+        // Local files stand in for the Installer payload. No system service
+        // or Installer is started, even when this runs on an equipped Mac.
+        do {
+            let fm=FileManager.default,lib=fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? fm.removeItem(at:lib) }
+            let tool=lib.appendingPathComponent("PrivilegedHelperTools/"+FanInstaller.label)
+            let job=lib.appendingPathComponent("LaunchDaemons/"+FanInstaller.label+".plist")
+            let pin=tool.appendingPathExtension("cdhash"),hash=Data(repeating:0x57,count:20)
+            var listening=false,opens=0,connections=0
+            let setup=FanControl(connect:{ connections+=1;return -1 },detect:{
+                FanComponent.detect(in:lib,hash:hash,available:listening)
+            })
+            setup.observe(sessionSample)
+            setup.prepareSelection()
+            setup.selection=2100
+            expect(setup.component.action=="启用调速" && opens==0,"未安装时提供启用入口，查看和预选不启动安装器")
+            setup.enable { opens+=1 }
+            setup.enable { opens+=1 }
+            setup.apply(2100)
+            waitUntil { !setup.preparing }
+            expect(opens==1 && connections==0 && setup.component == .missing && !setup.running,
+                   "准备中不会重复打开安装器，取消后不发调速命令")
+            setup.enable { throw CancellationError() }
+            waitUntil { !setup.preparing }
+            expect(setup.setupError==nil && setup.selection==2100 && !setup.running && connections==0,
+                   "取消授权后可继续拖动单一转速滑块，不自动应用")
+            setup.enable { throw FanInstaller.Failure.package }
+            waitUntil { !setup.preparing }
+            expect(setup.setupError != nil && !setup.running && setup.target==nil,
+                   "安装失败时保留自动调速和重试入口")
+            let install=try FanInstaller.installationScript(digest:Data(repeating:0xaa,count:32),client:hash,length:20000)
+            var scriptError:NSDictionary?
+            expect(NSAppleScript(source:install)?.compileAndReturnError(&scriptError)==true,
+                   "安装授权脚本可编译，测试期间不执行")
+            expect((try? FanInstaller.installationScript(digest:Data(),client:hash,length:1))==nil &&
+                   (try? FanInstaller.installationScript(digest:Data(repeating:0xaa,count:32),client:Data(),length:1))==nil,
+                   "缺少安装包摘要或运行进程签名时不生成授权请求")
+            setup.enable { throw FanInstaller.Failure.invalidApp }
+            waitUntil { !setup.preparing }
+            expect(setup.setupError != nil && setup.target==nil,"无法验证组件时保留系统自动调速，允许重试")
+            for path in [job,tool] {
+                try fm.createDirectory(at:path.deletingLastPathComponent(),withIntermediateDirectories:true)
+                try Data().write(to:path)
+            }
+            try fm.setAttributes([.posixPermissions:0o755],ofItemAtPath:tool.path)
+            listening=true
+            setup.refreshComponent()
+            expect(setup.component.action=="更新组件" && setup.setupError==nil,"识别已安装的 1.8 组件")
+            try Data(repeating:0x12,count:20).write(to:pin)
+            setup.refreshComponent()
+            expect(setup.component == .outdated,"相同版本号、不同构建的组件仍需更新")
+            setup.enable { opens+=1;try hash.write(to:pin) }
+            waitUntil { !setup.preparing }
+            expect(opens==2 && setup.component == .ready && setup.component.action==nil &&
+                   setup.selection==2100 && setup.target==nil && !setup.running && connections==0,
+                   "安装后保留预选，未点应用不连接、不写入")
+            listening=false
+            setup.refreshComponent()
+            setup.enable { opens+=1 }
+            expect(setup.component == .inactive && setup.component.action==nil && !setup.preparing &&
+                   opens==2 && connections==0,"后台项目关闭时显示检查提示，不要求重新安装")
+            listening=true
+            setup.refreshComponent()
+            expect(setup.component == .ready && setup.component.hint==nil,"组件重新就绪后恢复应用入口")
+        } catch { fatalError("调速组件模拟失败，\(error)") }
         sessions.observe(sessionSample)
         for _ in 0..<2 {
             sessions.apply(1800)
@@ -160,9 +225,21 @@ import Foundation
         sessions.apply(1800)
         reply(RotorWrongBuild)
         waitUntil { !sessions.running }
-        expect(!sessions.running && received()==nil && sessions.phase == .notice("请安装与此版本配套的 RotorFan.pkg"),
-               "组件版本不符不发送调速命令")
+        sessions.refreshComponent()
+        expect(!sessions.running && received()==nil && sessions.component.action=="更新组件",
+               "组件拒绝配对时不发送指令，即使磁盘摘要匹配也显示更新组件")
         close(peers[1])
+        sessions.enable { throw CancellationError() }
+        waitUntil { !sessions.preparing }
+        sessions.apply(1800)
+        expect(!sessions.running && sessions.component.action=="更新组件","取消更新后仍可更新，不重试已拒绝的调速请求")
+        sessions.enable { throw FanInstaller.Failure.package }
+        waitUntil { !sessions.preparing }
+        expect(sessions.component.action=="更新组件" && sessions.setupError != nil,"失败后保留更新入口")
+        sessions.enable { }
+        waitUntil { !sessions.preparing }
+        expect(sessions.component == .ready && sessions.component.action==nil && !sessions.running,
+               "更新成功后才恢复应用入口，仍需用户明确应用")
         sessions.apply(1800)
         expect(sessions.prepareToQuit() && !sessions.running && received()==nil,"连接中退出可同步完成，不先回复再等待")
         close(peers[1])

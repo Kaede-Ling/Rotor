@@ -11,5 +11,5 @@ if [[ $1 == Checks ]]; then
     "$out/FanPolicy"
 fi
 clang -target arm64-apple-macos26.0 -O2 -Wall -Wextra -c Sources/Hardware.c -o "$out/Reader.o"
-swiftc -swift-version 5 -target arm64-apple-macos26.0 -import-objc-header Sources/Hardware.h Sources/{FanControl,Telemetry,Topology,Motion}.swift "Tests/$1.swift" "$out/Reader.o" -framework IOKit -framework CoreFoundation -o "$out/$1"
+swiftc -swift-version 5 -target arm64-apple-macos26.0 -import-objc-header Sources/Hardware.h Sources/{FanControl,FanInstaller,Telemetry,Topology,Motion}.swift "Tests/$1.swift" "$out/Reader.o" -framework IOKit -framework CoreFoundation -o "$out/$1"
 "$out/$1"

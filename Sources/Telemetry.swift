@@ -264,6 +264,7 @@ enum RotorAppearance: String, CaseIterable {
             discovered=true
             if !metrics.contains(selected) { select(.cpu) }
         }
+        if adjustingFan { fanControl.refreshComponent() }
         fanControl.observe(reading)
         history.append(reading)
         let cutoff = reading.date.addingTimeInterval(-301)

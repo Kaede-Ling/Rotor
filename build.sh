@@ -12,7 +12,6 @@ if [[ -d /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk ]]; then
 fi
 swift=(swiftc -swift-version 5 -sdk "$sdk" -target arm64-apple-macos26.0 -O)
 clang -O2 -Wall -Wextra -isysroot "$sdk" -target arm64-apple-macos26.0 -c Sources/Hardware.c -o "$build/Hardware.o"
-"${swift[@]}" -import-objc-header Sources/Hardware.h Sources/*.swift "$build/Hardware.o" -framework IOKit -framework CoreFoundation -o "$bundle/Contents/MacOS/Rotor"
 cp Info.plist "$bundle/Contents/"
 cp Sources/Optics.metal "$resources/"
 if [[ ! -f "$resources/Rotor.icns" || Sources/Optics.metal -nt "$resources/Rotor.icns" || Sources/Motion.swift -nt "$resources/Rotor.icns" || Tests/Render.swift -nt "$resources/Rotor.icns" ]]; then
@@ -27,12 +26,8 @@ if [[ ! -f "$resources/Rotor.icns" || Sources/Optics.metal -nt "$resources/Rotor
     iconutil -c icns "$setdir" -o "$resources/Rotor.icns"
 fi
 plutil -lint "$bundle/Contents/Info.plist"
-# Remove the obsolete embedded helper when rebuilding an older output.
-rm -f "$bundle/Contents/Helpers/RotorFan"
-codesign --force --options runtime --sign - "$bundle"
-codesign --verify --strict "$bundle"
-hash=$(codesign -dv --verbose=4 "$bundle" 2>&1 | awk -F= '/^CDHash=/{print $2}')
-[[ "$hash" =~ ^[0-9a-f]{40}$ ]]
+# Build the complete package before signing the app. The app binds its
+# final CDHash only after the administrator has approved installation.
 label=local.kaede.Rotor.Fan
 stage=$(mktemp -d "$build/package.XXXXXXXX")
 trap 'rm -rf "$stage"' EXIT
@@ -42,12 +37,25 @@ library="$stage/Library"
 mkdir -p "$library/PrivilegedHelperTools" "$library/LaunchDaemons"
 helper="$library/PrivilegedHelperTools/$label"
 clang -O2 -Wall -Wextra -isysroot "$sdk" -target arm64-apple-macos26.0 \
-    -DROTOR_FAN_TOOL -DROTOR_APP_HASH=\"$hash\" Sources/Hardware.c Sources/FanTool.c \
+    -DROTOR_FAN_TOOL Sources/Hardware.c Sources/FanTool.c \
     -framework IOKit -framework CoreFoundation -framework Security -o "$helper"
-codesign --force --options runtime --sign - "$helper"
+codesign --force --options runtime --sign - --identifier "$label" "$helper"
 codesign --verify --strict "$helper"
 plutil -lint "Installer/$label.plist"
 install -m 644 "Installer/$label.plist" "$library/LaunchDaemons/$label.plist"
+# Invalidate any previous pairing until the installation has succeeded.
+: > "$helper.cdhash"
+pkg="$resources/RotorFan.pkg"
 pkgbuild --root "$stage" --ownership recommended --install-location / \
     --identifier "$label" --version "$(plutil -extract CFBundleVersion raw Info.plist)" \
-    --scripts Installer/scripts "$out/RotorFan.pkg"
+    --scripts Installer/scripts "$pkg"
+manifest="$build/FanInputs.sha256"
+/usr/bin/shasum -a 256 < "$pkg" | /usr/bin/awk '{print $1}' | /usr/bin/xxd -r -p > "$manifest"
+[[ $(wc -c < "$manifest") -eq 32 ]]
+# An in-place rebuild may still contain a legacy standalone tool.
+rm -f "$bundle/Contents/Helpers/RotorFan"
+"${swift[@]}" -import-objc-header Sources/Hardware.h Sources/*.swift "$build/Hardware.o" \
+    -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __RotorInputs -Xlinker "$manifest" \
+    -framework IOKit -framework CoreFoundation -o "$bundle/Contents/MacOS/Rotor"
+codesign --force --options runtime --sign - "$bundle"
+codesign --verify --strict --deep "$bundle"
