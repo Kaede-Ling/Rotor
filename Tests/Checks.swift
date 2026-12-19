@@ -29,6 +29,52 @@ import Foundation
             return Sample(input,last:prior,interval:2,date:clock.addingTimeInterval(t),topology:Topology())
         }
         let s=point(0,10)
+        var bar = MenuBarLayout()
+        let standard = bar.content(for:s, available:s.available)
+        expect(standard.icon == Metric.fan.icon && standard.title == "10W  82°","菜单栏默认显示图标、整机功耗和芯片最高温")
+        bar.set(.cpu, visible:true, in:s.available)
+        bar.set(.cpu, visible:true, in:s.available)
+        bar.move(.cpu, by:-1, in:s.available)
+        bar.set(.power, visible:false, in:s.available)
+        bar.showsIcon = false
+        let textOnly = bar.content(for:s, available:s.available)
+        expect(textOnly.icon == nil && textOnly.title == "CPU 20%  82°","菜单栏可以隐藏图标、移除读数和调整顺序，同一读数只显示一次")
+        let suite = "RotorChecks." + UUID().uuidString
+        let defaults = UserDefaults(suiteName:suite)!
+        bar.save(to:defaults)
+        expect(MenuBarLayout.load(from:defaults) == bar,"重启后保留菜单栏的图标选择和读数顺序")
+        var delayed = MenuBarLayout(showsIcon:false,readings:[.cpu,.power,.memory])
+        let early: [Metric] = [.cpu,.memory,.temperature]
+        delayed.move(.memory, by:-1, in:early)
+        expect(delayed.selected(in:early) == [.memory,.cpu] && delayed.readings == [.memory,.power,.cpu],
+               "移动读数时保留尚未读到的功耗及其位置")
+        delayed.set(.cpu, visible:false, in:early)
+        delayed.set(.temperature, visible:true, in:early)
+        delayed.save(to:defaults)
+        expect(MenuBarLayout.load(from:defaults).selected(in:s.available) == [.memory,.power,.temperature],
+               "启动时增删其他读数并保存后，功耗恢复可读时仍按原位置显示")
+        var initial = MenuBarLayout()
+        initial.set(.memory, visible:true, in:early)
+        expect(initial.selected(in:s.available) == [.power,.temperature,.memory],
+               "首次勾选时还未上报功耗，发现功耗后仍显示默认读数")
+        initial = MenuBarLayout()
+        let basic: [Metric] = [.cpu,.memory]
+        initial.set(.memory, visible:true, in:basic)
+        initial.move(.memory, by:-1, in:basic)
+        initial.save(to:defaults)
+        let restored = MenuBarLayout.load(from:defaults)
+        expect(restored.selected(in:basic) == [.memory,.cpu] && restored.selected(in:s.available) == [.power,.temperature,.memory],
+               "恢复默认后在两项传感器就绪前排序，临时 CPU 读数不替代已保存的功耗和温度")
+        initial.set(.cpu, visible:true, in:s.available)
+        expect(initial.selected(in:s.available) == [.power,.temperature,.memory,.cpu],
+               "主动勾选 CPU 后不再随功耗和温度隐藏")
+        defaults.removePersistentDomain(forName:suite)
+        bar.set(.temperature, visible:false, in:s.available)
+        bar.set(.cpu, visible:false, in:s.available)
+        let iconOnly = bar.content(for:s, available:s.available)
+        expect(iconOnly.icon == Metric.fan.icon && iconOnly.title.isEmpty,"移除最后一项读数后仍能点菜单栏图标")
+        let percent = MenuBarLayout(readings:[.cpu,.gpu,.memory]).content(for:s, available:s.available)
+        expect(percent.title == "CPU 20%  GPU 42%  内存 " + Metric.memory.label(s[.memory]),"三项百分比均有名称")
         expect(Set(Metric.allCases.map(\.scene)).count==6,"六个指标分别进入独立场景")
         expect(s[.cpu]==20 && s.cores==[0.3,0.1],"逐核时间差和计数器回绕")
         expect(s.busiest==0 && s.hottest?.name=="Tp00" && s.gpuProbes.first?.name=="Tg08","热点和温度分组")
@@ -65,10 +111,18 @@ import Foundation
         air.select(.fan)
         expect(air.metrics.count==5 && !air.metrics.contains(.fan) && air.selected == .cpu,"无风扇从 CPU 启动并隐藏风扇入口")
         device.fanCount=1; device.rpm=0; device.fans.0=0
+        let fanOnly = MenuBarLayout(showsIcon:false,readings:[.fan])
+        expect(fanOnly.content(for:fixture(device),available:s.available).title == "0 RPM","菜单栏保留停转读数")
+        let absent = fanOnly.content(for:air.current!,available:air.metrics)
+        expect(absent.title.isEmpty && absent.icon == Metric.cpu.icon,"无风扇机型使用仅含风扇的设置也保留可点击入口")
         expect(fixture(device).available.contains(.fan) && fixture(device)[.fan]==0,"零转速保留风扇")
         device.fanCount=2; device.rpm=2200; device.fans.0 = .nan; device.fans.1=2200
         expect(fixture(device).fans == [nil,2200] && fixture(device).title(.fan)=="最快风扇","双扇缺读不显示成停转")
         device.watts = .nan; device.gpu = .nan; device.probes=0; device.hottest = .nan
+        let sparse = fixture(device)
+        expect(MenuBarLayout().content(for:sparse,available:sparse.available).title == "CPU 20%","无功耗及温度的机型默认显示 CPU 占用")
+        let missingReadings = MenuBarLayout(readings:[.power,.gpu,.temperature]).content(for:sparse,available:s.available)
+        expect(missingReadings.title == "—W  GPU —  —°","菜单栏临时缺读时保留位置，不误报零值")
         expect(fixture(device).available == [.fan,.cpu,.memory],"缺少功耗和探头时保留可读入口")
         device.probes=107; device.keys.106=0x5467304c; device.temperatures.106=98.5
         expect(fixture(device).gpuPeak?.value == 98.5 && fixture(device).probes.count==107,"超过 80 个探头仍参与峰值统计")

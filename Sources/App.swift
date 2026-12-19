@@ -6,8 +6,11 @@ import SwiftUI
 @MainActor final class App: NSObject, NSApplicationDelegate, NSWindowDelegate, NSPopoverDelegate {
     let model = MonitorModel()
     private var appearanceUpdates: AnyCancellable?
+    private var menuBarUpdates: AnyCancellable?
+    private var menuBarPanel: NSPanel?
+    private let menuBarFont = NSFont.monospacedDigitSystemFont(ofSize:12, weight:.medium)
     var window: NSWindow!
-    var symbol=""
+    private var symbol: String?
     private var dismissingWindow=false
     private var waitingForFirstPanel=true
     private var exiting=false
@@ -24,6 +27,7 @@ import SwiftUI
         let menu=NSMenu()
         let appMenu = NSMenu(title:"Rotor")
         appMenu.addItem(withTitle:"显示 Rotor",action:#selector(reveal),keyEquivalent:"0").target=self
+        appMenu.addItem(withTitle:"自定义菜单栏…",action:#selector(customizeMenuBar),keyEquivalent:",").target=self
         appMenu.addItem(withTitle:"隐藏 Rotor",action:#selector(NSApplication.hide(_:)),keyEquivalent:"h")
         appMenu.addItem(.separator())
         appMenu.addItem(withTitle:"退出 Rotor",action:#selector(NSApplication.terminate(_:)),keyEquivalent:"q")
@@ -40,11 +44,11 @@ import SwiftUI
         popover.delegate = self
         popover.contentViewController = NSHostingController(rootView:Compact(model:model) { [weak self] in self?.reveal() })
         popover.contentSize=NSSize(width:344,height:474)
-        item=NSStatusBar.system.statusItem(withLength:104)
+        item=NSStatusBar.system.statusItem(withLength:NSStatusItem.squareLength)
         if let button=item.button {
-            button.image=NSImage(systemSymbolName:"cpu",accessibilityDescription:"Rotor")
-            button.imagePosition = .imageLeading
-            button.font=NSFont.monospacedDigitSystemFont(ofSize:12, weight:.medium)
+            symbol = Metric.cpu.icon
+            button.image = NSImage(systemSymbolName:Metric.cpu.icon, accessibilityDescription:"Rotor")
+            button.font = menuBarFont
             button.target=self
             button.action = #selector(toggle)
             button.sendAction(on:[.leftMouseUp,.rightMouseUp])
@@ -82,21 +86,17 @@ import SwiftUI
                 }
                 self?.window.appearance = appearance
                 self?.popover.appearance = appearance
+                self?.menuBarPanel?.appearance = appearance
             }
-        model.onRead = { [weak self] s in
-            guard let button=self?.item.button else { return }
-            let available=self?.model.metrics ?? s.available
-            let icon=available.contains(.fan) ? "fanblades.fill" : "cpu"
-            if self?.symbol != icon {
-                self?.symbol=icon
-                button.image=NSImage(systemSymbolName:icon,accessibilityDescription:"Rotor")
-            }
-            let title = " " + [Metric.power,.temperature].compactMap { key in
-                s[key].map { String(format:"%.0f",$0)+(key == .temperature ? "°" : "W") }
-            }.joined(separator:"  ")
-            button.title = title == " " ? " CPU " + Metric.cpu.label(s[.cpu]) : title
-            button.toolTip="Rotor   " + available.map { s.title($0)+" "+$0.label(s[$0]) }.joined(separator:"   ")
-            self?.presentOnLaunchIfReady()
+        model.onCustomizeMenuBar = { [weak self] in self?.customizeMenuBar() }
+        model.onRead = { [weak self] sample in
+            guard let self else { return }
+            self.updateMenuBar(self.model.menuBar, sample:sample)
+            self.presentOnLaunchIfReady()
+        }
+        menuBarUpdates = model.$menuBar.sink { [weak self] layout in
+            guard let self, let sample = self.model.history.last else { return }
+            self.updateMenuBar(layout, sample:sample)
         }
         model.fanControl.onFinish={ [weak self] confirmed in
             if self?.exiting==true {
@@ -116,15 +116,62 @@ import SwiftUI
             name:NSWorkspace.willSleepNotification,object:nil)
         model.start()
     }
+    private func updateMenuBar(_ layout: MenuBarLayout, sample: Sample) {
+        guard let button = item.button else { return }
+        let available = model.metrics
+        let content = layout.content(for: sample, available: available)
+        if symbol != content.icon {
+            symbol = content.icon
+            button.image = symbol.flatMap { NSImage(systemSymbolName: $0, accessibilityDescription: nil) }
+        }
+        button.imagePosition = symbol == nil ? .noImage : (content.title.isEmpty ? .imageOnly : .imageLeading)
+        button.title = content.title.isEmpty || symbol == nil ? content.title : " " + content.title
+        // Reserve the full digit count so changing readings don't shift nearby items.
+        let widest = layout.selected(in:available).map { key in
+            switch key {
+            case .power: "2000W"
+            case .temperature: "100°"
+            case .fan: "20000 RPM"
+            case .cpu, .gpu, .memory: key.name + " 100%"
+            }
+        }.joined(separator:"  ")
+        let width = (widest as NSString).size(withAttributes:[.font:menuBarFont]).width
+        let length = content.title.isEmpty ? NSStatusItem.squareLength :
+            ceil(width) + (button.image.map { $0.size.width + 8 } ?? 0)
+        if item.length != length { item.length = length }
+        button.toolTip = "Rotor   " + available.map { sample.title($0)+" "+$0.label(sample[$0]) }.joined(separator:"   ")
+        button.setAccessibilityLabel("Rotor")
+        button.setAccessibilityValue(content.title)
+    }
+    @objc private func customizeMenuBar() {
+        waitingForFirstPanel = false
+        if popover.isShown { popover.performClose(nil) }
+        if menuBarPanel == nil {
+            let controller = NSHostingController(rootView:MenuBarSettings(model:model))
+            let panel = NSPanel(contentViewController:controller)
+            panel.styleMask = [.titled, .closable]
+            panel.setContentSize(controller.view.fittingSize)
+            panel.isFloatingPanel = true
+            panel.title = "自定义菜单栏"
+            panel.appearance = window.appearance
+            panel.isReleasedWhenClosed = false
+            panel.center()
+            menuBarPanel = panel
+        }
+        NSApp.activate(ignoringOtherApps:true)
+        menuBarPanel?.makeKeyAndOrderFront(nil)
+    }
     @objc private func anchorMoved(_ notification: Notification) {
         guard waitingForFirstPanel else { return }
         DispatchQueue.main.async { [weak self] in self?.presentOnLaunchIfReady() }
     }
+    private var hasMenuBarAnchor: Bool {
+        guard item.isVisible, let anchor = item.button?.window, let screen = anchor.screen else { return false }
+        return !anchor.frame.isEmpty && screen.frame.intersects(anchor.frame)
+    }
     private func presentOnLaunchIfReady() {
         // AppKit initially parks the status item just outside the display.
-        guard waitingForFirstPanel, !symbol.isEmpty,
-              let anchor=item.button?.window, let screen=anchor.screen,
-              anchor.frame.height>0, screen.frame.intersects(anchor.frame) else { return }
+        guard waitingForFirstPanel, !model.history.isEmpty, hasMenuBarAnchor else { return }
         NSApp.activate(ignoringOtherApps:true)
         showCompact()
     }
@@ -132,6 +179,7 @@ import SwiftUI
         if NSApp.currentEvent?.type == .rightMouseUp || NSApp.currentEvent?.modifierFlags.contains(.control)==true {
             let menu=NSMenu()
             menu.addItem(withTitle:"显示 Rotor",action:#selector(reveal),keyEquivalent:"").target=self
+            menu.addItem(withTitle:"自定义菜单栏…",action:#selector(customizeMenuBar),keyEquivalent:"").target=self
             if model.fanControl.running {
                 menu.addItem(withTitle:"恢复自动调速",action:#selector(restoreFan),keyEquivalent:"").target=self
             }
@@ -143,15 +191,18 @@ import SwiftUI
             popover.performClose(nil)
         } else { showCompact() }
     }
-    func showCompact() {
-        guard let button=item.button else { return }
+    func showCompact(collapseWindow: Bool = false) {
         waitingForFirstPanel=false
-        guard !popover.isShown else { return }
-        popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-        if window.isVisible && !model.pinned { hideDashboard() }
+        // A crowded menu bar may hide the whole item. Keep the dashboard reachable
+        // on reopen, and never hide it until AppKit actually presents the popover.
+        guard hasMenuBarAnchor, let button=item.button else { reveal(); return }
+        if !popover.isShown {
+            popover.animates = !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            popover.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
+        }
+        guard popover.isShown else { reveal(); return }
+        if window.isVisible && (collapseWindow || !model.pinned) { hideDashboard() }
         model.setVisible(true)
-        popover.show(relativeTo:button.bounds,of:button,preferredEdge:.minY)
-        model.setVisible(popover.isShown || window.occlusionState.contains(.visible))
     }
     func popoverDidClose(_ notification:Notification) {
         guard !popover.isShown else { return }
@@ -178,8 +229,7 @@ import SwiftUI
         }
     }
     private func collapse() {
-        hideDashboard()
-        showCompact()
+        showCompact(collapseWindow:true)
     }
     @objc func reveal() {
         waitingForFirstPanel=false

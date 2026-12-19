@@ -19,6 +19,7 @@ struct Compact: View {
                     Text(Sample.chip).foregroundStyle(.secondary).font(.system(size:12,weight:.medium))
                 }
                 Spacer()
+                MenuBarButton(model:model, size:24)
                 AppearancePicker(selection: $model.appearance, size: 24)
                 Button(action:expand) {
                     Image(systemName:"arrow.up.left.and.arrow.down.right").frame(width:24,height:24)

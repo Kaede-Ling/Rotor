@@ -2,7 +2,7 @@ import Foundation
 import Darwin
 import Combine
 
-enum Metric: Int, CaseIterable, Identifiable {
+enum Metric: Int, CaseIterable, Identifiable, Codable {
     case fan, temperature, power, cpu, gpu, memory
     var id: Int { rawValue }
     var name: String { ["风扇", "芯片最高温", "整机功耗", "CPU", "GPU", "内存"][id] }
@@ -197,7 +197,74 @@ enum RotorAppearance: String, CaseIterable {
     }
 }
 
+struct MenuBarLayout: Codable, Equatable {
+    var showsIcon: Bool
+    private(set) var readings: [Metric]
+    private var automaticCPU: Bool
+
+    init(showsIcon: Bool = true, readings: [Metric]? = nil) {
+        self.showsIcon = showsIcon
+        // CPU stands in for the two default sensors only until one is discovered.
+        self.readings = readings ?? [.power,.temperature,.cpu]
+        automaticCPU = readings == nil
+    }
+
+    private static let key = "RotorMenuBar"
+    static func load(from defaults: UserDefaults = .standard) -> Self {
+        guard let data = defaults.data(forKey: key),
+              let layout = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
+        guard layout.readings.count == Set(layout.readings).count else { return Self() }
+        return layout
+    }
+    func save(to defaults: UserDefaults = .standard) {
+        defaults.set(try? JSONEncoder().encode(self), forKey: Self.key)
+    }
+    func selected(in available: [Metric]) -> [Metric] {
+        let hideCPU = automaticCPU && (available.contains(.power) || available.contains(.temperature))
+        return readings.filter { available.contains($0) && !(hideCPU && $0 == .cpu) }
+    }
+    mutating func set(_ metric: Metric, visible: Bool, in available: [Metric]) {
+        guard available.contains(metric), selected(in:available).contains(metric) != visible else { return }
+        readings.removeAll { $0 == metric }
+        if visible { readings.append(metric) }
+        if metric == .cpu { automaticCPU = false }
+        if automaticCPU && !readings.contains(.power) && !readings.contains(.temperature) {
+            readings.removeAll { $0 == .cpu }
+            automaticCPU = false
+        }
+        if readings.isEmpty { showsIcon = true }
+    }
+    mutating func move(_ metric: Metric, by offset: Int, in available: [Metric]) {
+        // A sensor may not have reported yet. Swap only the visible slots in the saved order.
+        let keys = selected(in:available)
+        guard let index = keys.firstIndex(of:metric), keys.indices.contains(index + offset),
+              let from = readings.firstIndex(of:metric),
+              let to = readings.firstIndex(of:keys[index + offset]) else { return }
+        readings.swapAt(from,to)
+    }
+
+    func content(for sample: Sample, available: [Metric]) -> (icon: String?, title: String) {
+        let keys = selected(in: available)
+        let icon = available.contains(.fan) ? Metric.fan.icon : Metric.cpu.icon
+        let title = keys.map { key in
+            let value = sample[key]
+            switch key {
+            case .power, .temperature:
+                let number = value.map { String(format: "%.0f", $0) } ?? "—"
+                return number + (key == .power ? "W" : "°")
+            case .cpu, .gpu, .memory: return key.name + " " + key.label(value)
+            case .fan: return value == nil ? "— RPM" : key.label(value)
+            }
+        }.joined(separator: "  ")
+        return (showsIcon || keys.isEmpty ? icon : nil, title)
+    }
+}
+
 @MainActor final class MonitorModel: ObservableObject {
+    @Published var menuBar = MenuBarLayout.load() {
+        didSet { menuBar.save() }
+    }
+    var onCustomizeMenuBar: (() -> Void)?
     @Published var appearance = RotorAppearance.saved {
         didSet { UserDefaults.standard.set(appearance.rawValue, forKey: RotorAppearance.defaultsKey) }
     }

@@ -116,6 +116,8 @@ struct Dashboard: View {
                     Text(model.history.isEmpty ? "读取中" : "实时").foregroundStyle(.secondary)
                 }.font(.system(size:12,weight:.medium))
             }
+            MenuBarButton(model:model, size:28)
+                .glassEffect(.regular.interactive(), in: .circle)
             AppearancePicker(selection: $model.appearance, size: 28)
                 .glassEffect(.regular.interactive(), in: .circle)
             Button(action:collapse) {
